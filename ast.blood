@@ -1,0 +1,474 @@
+/// Complete typed flat-arena Python 3.12+ AST modeled for structural and span parity
+/// with CPython `ast` and `rustpython-ast`.
+namespace python_ast
+
+// ---------------------------------------------------------------------------
+// Arena Node Identifiers (4-byte `Copy`)
+// ---------------------------------------------------------------------------
+
+/// Index into `Module.exprs`.
+@derive(Copy, Eq, Show)
+pub struct ExprId {
+    pub idx: u32,
+}
+
+/// Index into `Module.stmts`.
+@derive(Copy, Eq, Show)
+pub struct StmtId {
+    pub idx: u32,
+}
+
+/// Index into `Module.patterns`.
+@derive(Copy, Eq, Show)
+pub struct PatternId {
+    pub idx: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Operators, Contexts, Constants
+// ---------------------------------------------------------------------------
+
+/// Expression usage context (`Load`, `Store`, `Del`).
+@derive(Copy, Eq, Show)
+pub enum ExprContext {
+    Load,
+    Store,
+    Del,
+}
+
+/// Boolean short-circuit operator (`and`, `or`).
+@derive(Copy, Eq, Show)
+pub enum BoolOp {
+    And,
+    Or,
+}
+
+/// Arithmetic, bitwise, and matrix binary operator.
+@derive(Copy, Eq, Show)
+pub enum Operator {
+    Add,
+    Sub,
+    Mult,
+    MatMult,
+    Div,
+    Mod,
+    Pow,
+    LShift,
+    RShift,
+    BitOr,
+    BitXor,
+    BitAnd,
+    FloorDiv,
+}
+
+/// Canonical Python source symbol for `Operator`.
+pub fn Operator.as_str(op: Operator) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mult => "*",
+        .MatMult => "@",
+        .Div => "/",
+        .Mod => "%",
+        .Pow => "**",
+        .LShift => "<<",
+        .RShift => ">>",
+        .BitOr => "|",
+        .BitXor => "^",
+        .BitAnd => "&",
+        .FloorDiv => "//",
+    }
+}
+
+/// Unary prefix operator (`~`, `not`, `+`, `-`).
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Invert,
+    Not,
+    UAdd,
+    USub,
+}
+
+/// Comparison operator (including `is`, `is not`, `in`, `not in`).
+@derive(Copy, Eq, Show)
+pub enum CmpOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtE,
+    Gt,
+    GtE,
+    Is,
+    IsNot,
+    In,
+    NotIn,
+}
+
+/// Canonical Python source symbol for `CmpOp`.
+pub fn CmpOp.as_str(op: CmpOp) -> str {
+    match op {
+        .Eq => "==",
+        .NotEq => "!=",
+        .Lt => "<",
+        .LtE => "<=",
+        .Gt => ">",
+        .GtE => ">=",
+        .Is => "is",
+        .IsNot => "is not",
+        .In => "in",
+        .NotIn => "not in",
+    }
+}
+
+/// F-string conversion specifier (`!s`, `!r`, `!a`, or none).
+@derive(Copy, Eq, Show)
+pub enum ConversionFlag {
+    None,
+    Str,
+    Repr,
+    Ascii,
+}
+
+/// Literal constant value stored in `ExprKind.Constant` and `PatternKind.MatchSingleton`.
+@derive(Eq, Show)
+pub enum Constant {
+    None,
+    Bool(bool),
+    Int(i64),
+    BigInt(str),
+    Float(f64),
+    Complex { real: f64, imag: f64 },
+    Str(str),
+    Bytes(Vec<u8>),
+    Ellipsis,
+}
+
+// ---------------------------------------------------------------------------
+// Auxiliary AST Nodes
+// ---------------------------------------------------------------------------
+
+/// Function or lambda parameter declaration.
+@derive(Eq, Show)
+pub struct Arg {
+    pub name: str,
+    pub annotation: Option<ExprId>,
+    pub span: Span,
+}
+
+/// Parameter paired with its optional default expression.
+@derive(Eq, Show)
+pub struct ArgWithDefault {
+    pub def: Arg,
+    pub default: Option<ExprId>,
+    pub span: Span,
+}
+
+/// Complete Python function / lambda parameter specification.
+@derive(Eq, Show)
+pub struct Arguments {
+    pub posonlyargs: Vec<ArgWithDefault>,
+    pub args: Vec<ArgWithDefault>,
+    pub vararg: Option<Arg>,
+    pub kwonlyargs: Vec<ArgWithDefault>,
+    pub kwarg: Option<Arg>,
+    pub span: Span,
+}
+
+/// Construct an empty `Arguments` list at `span`.
+pub fn Arguments.empty(span: Span) -> Arguments {
+    Arguments {
+        posonlyargs: Vec.new(),
+        args: Vec.new(),
+        vararg: .None,
+        kwonlyargs: Vec.new(),
+        kwarg: .None,
+        span,
+    }
+}
+
+/// Keyword argument `name=value` or dictionary unpacking `**value` (`arg == .None`).
+@derive(Eq, Show)
+pub struct Keyword {
+    pub arg: Option<str>,
+    pub value: ExprId,
+    pub span: Span,
+}
+
+/// Import alias `name [as asname]`.
+@derive(Eq, Show)
+pub struct Alias {
+    pub name: str,
+    pub asname: Option<str>,
+    pub span: Span,
+}
+
+/// Single context manager item `expr [as target]` in `with` / `async with`.
+@derive(Copy, Eq, Show)
+pub struct WithItem {
+    pub context_expr: ExprId,
+    pub optional_vars: Option<ExprId>,
+    pub span: Span,
+}
+
+/// Single `[async] for target in iter [if cond]*` generator clause in comprehensions.
+@derive(Eq, Show)
+pub struct Comprehension {
+    pub target: ExprId,
+    pub iter: ExprId,
+    pub ifs: Vec<ExprId>,
+    pub is_async: bool,
+    pub span: Span,
+}
+
+/// `except [Type [as name]]:` or `except* Type [as name]:` handler.
+@derive(Eq, Show)
+pub struct ExceptHandler {
+    pub exc_type: Option<ExprId>,
+    pub name: Option<str>,
+    pub body: Vec<StmtId>,
+    pub span: Span,
+}
+
+/// PEP 695 generic type parameter (`T[: Bound]`, `*Ts`, `**P`).
+@derive(Eq, Show)
+pub enum TypeParam {
+    TypeVar { name: str, bound: Option<ExprId>, span: Span },
+    ParamSpec { name: str, span: Span },
+    TypeVarTuple { name: str, span: Span },
+}
+
+/// Single `case pattern [if guard]: body` arm in a `match` statement.
+@derive(Eq, Show)
+pub struct MatchCase {
+    pub pattern: PatternId,
+    pub guard: Option<ExprId>,
+    pub body: Vec<StmtId>,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------------------
+// PEP 634 Structural Patterns
+// ---------------------------------------------------------------------------
+
+/// All 8 Python 3.10+ structural pattern variants.
+@derive(Eq, Show)
+pub enum PatternKind {
+    MatchValue { value: ExprId },
+    MatchSingleton { value: Constant },
+    MatchSequence { patterns: Vec<PatternId> },
+    MatchMapping { keys: Vec<ExprId>, patterns: Vec<PatternId>, rest: Option<str> },
+    MatchClass { cls: ExprId, patterns: Vec<PatternId>, kwd_attrs: Vec<str>, kwd_patterns: Vec<PatternId> },
+    MatchStar { name: Option<str> },
+    MatchAs { pattern: Option<PatternId>, name: Option<str> },
+    MatchOr { patterns: Vec<PatternId> },
+}
+
+/// Pattern node stored in `Module.patterns`.
+@derive(Eq, Show)
+pub struct PatternNode {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------------------
+// Expressions (all 27 Python AST expression kinds)
+// ---------------------------------------------------------------------------
+
+/// All 27 Python 3.12+ expression variants.
+@derive(Eq, Show)
+pub enum ExprKind {
+    BoolOp { op: BoolOp, values: Vec<ExprId> },
+    NamedExpr { target: ExprId, value: ExprId },
+    BinOp { left: ExprId, op: Operator, right: ExprId },
+    UnaryOp { op: UnaryOp, operand: ExprId },
+    Lambda { args: Arguments, body: ExprId },
+    IfExp { cond: ExprId, body: ExprId, orelse: ExprId },
+    Dict { keys: Vec<Option<ExprId>>, values: Vec<ExprId> },
+    Set { elts: Vec<ExprId> },
+    ListComp { elt: ExprId, generators: Vec<Comprehension> },
+    SetComp { elt: ExprId, generators: Vec<Comprehension> },
+    DictComp { key: ExprId, value: ExprId, generators: Vec<Comprehension> },
+    GeneratorExp { elt: ExprId, generators: Vec<Comprehension> },
+    Await { value: ExprId },
+    Yield { value: Option<ExprId> },
+    YieldFrom { value: ExprId },
+    Compare { left: ExprId, ops: Vec<CmpOp>, comparators: Vec<ExprId> },
+    Call { func: ExprId, args: Vec<ExprId>, keywords: Vec<Keyword> },
+    FormattedValue { value: ExprId, conversion: ConversionFlag, format_spec: Option<ExprId> },
+    JoinedStr { values: Vec<ExprId> },
+    Constant { value: Constant, kind: Option<str> },
+    Attribute { value: ExprId, attr: str, ctx: ExprContext },
+    Subscript { value: ExprId, slice: ExprId, ctx: ExprContext },
+    Starred { value: ExprId, ctx: ExprContext },
+    Name { id: str, ctx: ExprContext },
+    List { elts: Vec<ExprId>, ctx: ExprContext },
+    Tuple { elts: Vec<ExprId>, ctx: ExprContext },
+    Slice { lower: Option<ExprId>, upper: Option<ExprId>, step: Option<ExprId> },
+}
+
+/// Expression node stored in `Module.exprs`.
+@derive(Eq, Show)
+pub struct ExprNode {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------------------
+// Statements (all 28 Python 3.12 AST statement kinds)
+// ---------------------------------------------------------------------------
+
+/// All 28 Python 3.12+ statement variants.
+@derive(Eq, Show)
+pub enum StmtKind {
+    FunctionDef {
+        name: str,
+        args: Arguments,
+        body: Vec<StmtId>,
+        decorator_list: Vec<ExprId>,
+        returns: Option<ExprId>,
+        type_params: Vec<TypeParam>,
+    },
+    AsyncFunctionDef {
+        name: str,
+        args: Arguments,
+        body: Vec<StmtId>,
+        decorator_list: Vec<ExprId>,
+        returns: Option<ExprId>,
+        type_params: Vec<TypeParam>,
+    },
+    ClassDef {
+        name: str,
+        bases: Vec<ExprId>,
+        keywords: Vec<Keyword>,
+        body: Vec<StmtId>,
+        decorator_list: Vec<ExprId>,
+        type_params: Vec<TypeParam>,
+    },
+    Return { value: Option<ExprId> },
+    Delete { targets: Vec<ExprId> },
+    Assign { targets: Vec<ExprId>, value: ExprId },
+    TypeAlias { name: ExprId, type_params: Vec<TypeParam>, value: ExprId },
+    AugAssign { target: ExprId, op: Operator, value: ExprId },
+    AnnAssign { target: ExprId, annotation: ExprId, value: Option<ExprId>, simple: bool },
+    For { target: ExprId, iter: ExprId, body: Vec<StmtId>, orelse: Vec<StmtId> },
+    AsyncFor { target: ExprId, iter: ExprId, body: Vec<StmtId>, orelse: Vec<StmtId> },
+    While { cond: ExprId, body: Vec<StmtId>, orelse: Vec<StmtId> },
+    If { cond: ExprId, body: Vec<StmtId>, orelse: Vec<StmtId> },
+    With { items: Vec<WithItem>, body: Vec<StmtId> },
+    AsyncWith { items: Vec<WithItem>, body: Vec<StmtId> },
+    Match { subject: ExprId, cases: Vec<MatchCase> },
+    Raise { exc: Option<ExprId>, cause: Option<ExprId> },
+    Try {
+        body: Vec<StmtId>,
+        handlers: Vec<ExceptHandler>,
+        orelse: Vec<StmtId>,
+        finalbody: Vec<StmtId>,
+    },
+    TryStar {
+        body: Vec<StmtId>,
+        handlers: Vec<ExceptHandler>,
+        orelse: Vec<StmtId>,
+        finalbody: Vec<StmtId>,
+    },
+    Assert { cond: ExprId, msg: Option<ExprId> },
+    Import { names: Vec<Alias> },
+    ImportFrom { module: Option<str>, names: Vec<Alias>, level: u32 },
+    Global { names: Vec<str> },
+    Nonlocal { names: Vec<str> },
+    Expr { value: ExprId },
+    Pass,
+    Break,
+    Continue,
+}
+
+/// Statement node stored in `Module.stmts`.
+@derive(Eq, Show)
+pub struct StmtNode {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+// ---------------------------------------------------------------------------
+// Module Container (Flat Arena)
+// ---------------------------------------------------------------------------
+
+/// Parsed Python module holding top-level statements and flat AST node arenas.
+@derive(Eq, Show)
+pub struct Module {
+    pub body: Vec<StmtId>,
+    pub stmts: Vec<StmtNode>,
+    pub exprs: Vec<ExprNode>,
+    pub patterns: Vec<PatternNode>,
+}
+
+/// Create an empty `Module` with pre-sized arena capacities estimated from `source_len`.
+pub fn Module.with_capacity_for(source_len: u64) -> Module {
+    let est_exprs: u64 = source_len / 10u64 + 16u64
+    let est_stmts: u64 = source_len / 32u64 + 8u64
+    Module {
+        body: Vec.with_capacity<StmtId>(est_stmts / 2u64 + 4u64),
+        stmts: Vec.with_capacity<StmtNode>(est_stmts),
+        exprs: Vec.with_capacity<ExprNode>(est_exprs),
+        patterns: Vec.new<PatternNode>(),
+    }
+}
+
+/// Borrow a statement node by `StmtId`.
+@inline
+pub fn Module.stmt(m: Module, id: StmtId) -> view StmtNode {
+    m.stmts[id.idx.to_u64()]
+}
+
+/// Borrow an expression node by `ExprId`.
+@inline
+pub fn Module.expr(m: Module, id: ExprId) -> view ExprNode {
+    m.exprs[id.idx.to_u64()]
+}
+
+/// Borrow a pattern node by `PatternId`.
+@inline
+pub fn Module.pattern(m: Module, id: PatternId) -> view PatternNode {
+    m.patterns[id.idx.to_u64()]
+}
+
+/// Total number of statement nodes allocated in the arena.
+@inline
+pub fn Module.stmt_count(m: Module) -> u64 {
+    m.stmts.len()
+}
+
+/// Total number of expression nodes allocated in the arena.
+@inline
+pub fn Module.expr_count(m: Module) -> u64 {
+    m.exprs.len()
+}
+
+/// Total number of pattern nodes allocated in the arena.
+@inline
+pub fn Module.pattern_count(m: Module) -> u64 {
+    m.patterns.len()
+}
+
+/// Append a statement node to the arena and return its `StmtId`.
+@inline
+pub fn Module.push_stmt(mut m: Module, move kind: StmtKind, span: Span) -> StmtId {
+    let idx: u32 = m.stmts.len().to_u32()
+    m.stmts.push(StmtNode { kind: move kind, span })
+    StmtId { idx }
+}
+
+/// Append an expression node to the arena and return its `ExprId`.
+@inline
+pub fn Module.push_expr(mut m: Module, move kind: ExprKind, span: Span) -> ExprId {
+    let idx: u32 = m.exprs.len().to_u32()
+    m.exprs.push(ExprNode { kind: move kind, span })
+    ExprId { idx }
+}
+
+/// Append a pattern node to the arena and return its `PatternId`.
+@inline
+pub fn Module.push_pattern(mut m: Module, move kind: PatternKind, span: Span) -> PatternId {
+    let idx: u32 = m.patterns.len().to_u32()
+    m.patterns.push(PatternNode { kind: move kind, span })
+    PatternId { idx }
+}

@@ -1,0 +1,1283 @@
+/// Python 3.12+ statement parser covering all 28 statement kinds, suites, decorators,
+/// PEP 634 structural pattern matching (`match`/`case`), PEP 654 `except*`, and PEP 695
+/// generic type parameters and `type` aliases.
+namespace python_ast
+
+// ---------------------------------------------------------------------------
+// Module Body & Indented Suites
+// ---------------------------------------------------------------------------
+
+priv fn parse_module_body(mut p: Parser) fails { ParseError } {
+    let body: Vec<StmtId> = Vec.with_capacity<StmtId>(p.tokens.len() / 16u64 + 4u64)
+    while p_peek(p) != .Eof {
+        if p_eat(mut p, .Newline) {
+            continue
+        }
+        parse_stmt_into(mut p, mut body)?
+    }
+    p.mod.body = move body
+}
+
+/// Parse a `Suite` (`: simple_stmt_line` OR `: NEWLINE INDENT stmt+ DEDENT`).
+priv fn parse_suite(mut p: Parser) -> Vec<StmtId> fails { ParseError } {
+    let body: Vec<StmtId> = Vec.with_capacity<StmtId>(4u64)
+    if p_eat(mut p, .Newline) {
+        while p_eat(mut p, .Newline) {}
+        let _ = p_expect(mut p, .Indent, "indented block")?
+        while p_peek(p) != .Dedent && p_peek(p) != .Eof {
+            if p_eat(mut p, .Newline) {
+                continue
+            }
+            parse_stmt_into(mut p, mut body)?
+        }
+        let _ = p_expect(mut p, .Dedent, "dedent closing block")?
+        if body.is_empty() {
+            fail ParseError.new(.SyntaxError, "expected at least one statement in block", p_peek_span(p))
+        }
+        return body
+    }
+    parse_simple_stmt_line(mut p, mut body)?
+    body
+}
+
+/// Parse one compound statement or one semicolon-separated simple statement line into `out`.
+priv fn parse_stmt_into(mut p: Parser, mut out: Vec<StmtId>) fails { ParseError } {
+    p_enter_depth(mut p)?
+    defer p_leave_depth(mut p)
+
+    let k: TokenKind = p_peek(p)
+    if k == .KwIf {
+        out.push(parse_if_stmt(mut p)?)
+        return
+    }
+    if k == .KwWhile {
+        out.push(parse_while_stmt(mut p)?)
+        return
+    }
+    if k == .KwFor {
+        out.push(parse_for_stmt(mut p, false)?)
+        return
+    }
+    if k == .KwWith {
+        out.push(parse_with_stmt(mut p, false)?)
+        return
+    }
+    if k == .KwTry {
+        out.push(parse_try_stmt(mut p)?)
+        return
+    }
+    if k == .KwDef {
+        out.push(parse_func_def(mut p, false, Vec.new())?)
+        return
+    }
+    if k == .KwClass {
+        out.push(parse_class_def(mut p, Vec.new())?)
+        return
+    }
+    if k == .At {
+        out.push(parse_decorated(mut p)?)
+        return
+    }
+    if k == .KwAsync {
+        let next: TokenKind = p_peek_at(p, 1u64)
+        if next == .KwDef {
+            out.push(parse_func_def(mut p, true, Vec.new())?)
+            return
+        }
+        if next == .KwFor {
+            out.push(parse_for_stmt(mut p, true)?)
+            return
+        }
+        if next == .KwWith {
+            out.push(parse_with_stmt(mut p, true)?)
+            return
+        }
+        fail ParseError.new(.SyntaxError, "expected 'def', 'for', or 'with' after 'async'", p_peek_span(p))
+    }
+    if k == .Name && is_match_stmt_start(p) {
+        out.push(parse_match_stmt(mut p)?)
+        return
+    }
+    parse_simple_stmt_line(mut p, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// Simple (Small) Statements
+// ---------------------------------------------------------------------------
+
+priv fn parse_simple_stmt_line(mut p: Parser, mut out: Vec<StmtId>) fails { ParseError } {
+    out.push(parse_small_stmt(mut p)?)
+    while p_eat(mut p, .Semi) {
+        let next: TokenKind = p_peek(p)
+        if next == .Newline || next == .Eof || next == .Dedent {
+            break
+        }
+        out.push(parse_small_stmt(mut p)?)
+    }
+    if p_peek(p) != .Eof && p_peek(p) != .Dedent {
+        let _ = p_expect(mut p, .Newline, "newline after statement")?
+    }
+}
+
+priv fn parse_small_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let k: TokenKind = p_peek(p)
+    match k {
+        .KwPass => {
+            let tok: Token = p_advance(mut p)
+            p_push_stmt(mut p, .Pass, tok.span())
+        },
+        .KwBreak => {
+            let tok: Token = p_advance(mut p)
+            p_push_stmt(mut p, .Break, tok.span())
+        },
+        .KwContinue => {
+            let tok: Token = p_advance(mut p)
+            p_push_stmt(mut p, .Continue, tok.span())
+        },
+        .KwReturn => parse_return_stmt(mut p)?,
+        .KwDel => parse_del_stmt(mut p)?,
+        .KwRaise => parse_raise_stmt(mut p)?,
+        .KwAssert => parse_assert_stmt(mut p)?,
+        .KwImport => parse_import_stmt(mut p)?,
+        .KwFrom => parse_import_from_stmt(mut p)?,
+        .KwGlobal => parse_global_stmt(mut p)?,
+        .KwNonlocal => parse_nonlocal_stmt(mut p)?,
+        .KwYield => {
+            let y: ExprId = parse_yield_expr(mut p)?
+            let sp: Span = p_expr_span(p, y)
+            p_push_stmt(mut p, .Expr { value: y }, sp)
+        },
+        .Name => {
+            if is_type_alias_start(p) {
+                parse_type_alias_stmt(mut p)?
+            } else {
+                parse_expr_or_assign_stmt(mut p)?
+            }
+        },
+        _ => parse_expr_or_assign_stmt(mut p)?,
+    }
+}
+
+priv fn parse_return_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwReturn, "'return'")?
+    if can_start_expr_or_star(p_peek(p)) {
+        let val: ExprId = parse_testlist(mut p)?
+        let end: u32 = p_prev_end(p)
+        return p_push_stmt(mut p, .Return { value: .Some(val) }, Span.new(tok.start, end))
+    }
+    p_push_stmt(mut p, .Return { value: .None }, tok.span())
+}
+
+priv fn parse_del_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwDel, "'del'")?
+    let (targets, _) = parse_del_targets(mut p)?
+    let end: u32 = p_prev_end(p)
+    for t in targets {
+        set_expr_ctx(mut p, t, .Del)?
+    }
+    p_push_stmt(mut p, .Delete { targets: move targets }, Span.new(tok.start, end))
+}
+
+priv fn parse_raise_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwRaise, "'raise'")?
+    if !can_start_expr_or_star(p_peek(p)) {
+        return p_push_stmt(mut p, .Raise { exc: .None, cause: .None }, tok.span())
+    }
+    let exc: ExprId = parse_test(mut p)?
+    let cause: Option<ExprId> = if p_eat(mut p, .KwFrom) {
+        let c: ExprId = parse_test(mut p)?
+        .Some(c)
+    } else {
+        .None
+    }
+    let end: u32 = p_prev_end(p)
+    p_push_stmt(mut p, .Raise { exc: .Some(exc), cause }, Span.new(tok.start, end))
+}
+
+priv fn parse_assert_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwAssert, "'assert'")?
+    let cond: ExprId = parse_test(mut p)?
+    let msg: Option<ExprId> = if p_eat(mut p, .Comma) {
+        let m: ExprId = parse_test(mut p)?
+        .Some(m)
+    } else {
+        .None
+    }
+    let end: u32 = p_prev_end(p)
+    p_push_stmt(mut p, .Assert { cond, msg }, Span.new(tok.start, end))
+}
+
+priv fn parse_dotted_name(mut p: Parser) -> (str, Span) fails { ParseError } {
+    let first: Token = p_expect(mut p, .Name, "module name")?
+    let start: u32 = first.start
+    let end: u32 = first.end
+    if p_peek(p) != .Dot {
+        return (p_tok_str(p, first), Span.new(start, end))
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_str(p_tok_str(p, first))
+    while p_eat(mut p, .Dot) {
+        let seg: Token = p_expect(mut p, .Name, "identifier after '.' in dotted name")?
+        end = seg.end
+        buf.push_byte('.')
+        buf.push_str(p_tok_str(p, seg))
+    }
+    let name: str = buf.into_str_lossy()
+    (move name, Span.new(start, end))
+}
+
+priv fn parse_import_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwImport, "'import'")?
+    let names: Vec<Alias> = Vec.with_capacity<Alias>(2u64)
+    let end: u32 = tok.end
+    while true {
+        let (mod_name, nsp) = parse_dotted_name(mut p)?
+        let a_end: u32 = nsp.end
+        let asname: Option<str> = if p_eat(mut p, .KwAs) {
+            let as_tok: Token = p_expect(mut p, .Name, "alias name after 'as'")?
+            a_end = as_tok.end
+            .Some(p_tok_str(p, as_tok))
+        } else {
+            .None
+        }
+        end = a_end
+        names.push(Alias { name: move mod_name, asname: move asname, span: Span.new(nsp.start, a_end) })
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p_push_stmt(mut p, .Import { names: move names }, Span.new(tok.start, end))
+}
+
+priv fn parse_import_from_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwFrom, "'from'")?
+    let level: u32 = 0u32
+    while true {
+        if p_eat(mut p, .Dot) {
+            level += 1u32
+        } else if p_eat(mut p, .Ellipsis) {
+            level += 3u32
+        } else {
+            break
+        }
+    }
+
+    let module_opt: Option<str> = if p_peek(p) == .Name {
+        let (mname, _) = parse_dotted_name(mut p)?
+        .Some(move mname)
+    } else {
+        if level == 0u32 {
+            fail ParseError.new(.SyntaxError, "expected module name or relative dots after 'from'", p_peek_span(p))
+        }
+        .None
+    }
+
+    let _ = p_expect(mut p, .KwImport, "'import'")?
+    let names: Vec<Alias> = Vec.with_capacity<Alias>(4u64)
+    let end: u32 = tok.end
+
+    if p_peek(p) == .Star {
+        let star_tok: Token = p_advance(mut p)
+        end = star_tok.end
+        names.push(Alias { name: "*", asname: .None, span: star_tok.span() })
+    } else if p_eat(mut p, .LParen) {
+        while p_peek(p) != .RParen && p_peek(p) != .Eof {
+            let n_tok: Token = p_expect(mut p, .Name, "imported name")?
+            let a_end: u32 = n_tok.end
+            let asname: Option<str> = if p_eat(mut p, .KwAs) {
+                let as_tok: Token = p_expect(mut p, .Name, "alias name after 'as'")?
+                a_end = as_tok.end
+                .Some(p_tok_str(p, as_tok))
+            } else {
+                .None
+            }
+            names.push(Alias {
+                name: p_tok_str(p, n_tok),
+                asname: move asname,
+                span: Span.new(n_tok.start, a_end),
+            })
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+        if names.is_empty() {
+            fail ParseError.new(.SyntaxError, "expected at least one imported name", p_peek_span(p))
+        }
+        let rp: Token = p_expect(mut p, .RParen, "')' after import list")?
+        end = rp.end
+    } else {
+        while true {
+            let n_tok: Token = p_expect(mut p, .Name, "imported name")?
+            let a_end: u32 = n_tok.end
+            let asname: Option<str> = if p_eat(mut p, .KwAs) {
+                let as_tok: Token = p_expect(mut p, .Name, "alias name after 'as'")?
+                a_end = as_tok.end
+                .Some(p_tok_str(p, as_tok))
+            } else {
+                .None
+            }
+            end = a_end
+            names.push(Alias {
+                name: p_tok_str(p, n_tok),
+                asname: move asname,
+                span: Span.new(n_tok.start, a_end),
+            })
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+    }
+
+    p_push_stmt(mut p, .ImportFrom { module: move module_opt, names: move names, level }, Span.new(tok.start, end))
+}
+
+priv fn parse_global_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwGlobal, "'global'")?
+    let names: Vec<str> = Vec.with_capacity<str>(2u64)
+    let end: u32 = tok.end
+    while true {
+        let id_tok: Token = p_expect(mut p, .Name, "identifier in global statement")?
+        end = id_tok.end
+        names.push(p_tok_str(p, id_tok))
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p_push_stmt(mut p, .Global { names: move names }, Span.new(tok.start, end))
+}
+
+priv fn parse_nonlocal_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwNonlocal, "'nonlocal'")?
+    let names: Vec<str> = Vec.with_capacity<str>(2u64)
+    let end: u32 = tok.end
+    while true {
+        let id_tok: Token = p_expect(mut p, .Name, "identifier in nonlocal statement")?
+        end = id_tok.end
+        names.push(p_tok_str(p, id_tok))
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p_push_stmt(mut p, .Nonlocal { names: move names }, Span.new(tok.start, end))
+}
+
+priv fn parse_type_alias_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let type_tok: Token = p_advance(mut p)
+    let name_tok: Token = p_expect(mut p, .Name, "type alias name")?
+    let name_id: ExprId = p_push_expr(mut p, .Name { id: p_tok_str(p, name_tok), ctx: .Store }, name_tok.span())
+    let type_params: Vec<TypeParam> = if p_peek(p) == .LBracket {
+        parse_type_param_list(mut p)?
+    } else {
+        Vec.new()
+    }
+    let _ = p_expect(mut p, .Equal, "'=' in type alias")?
+    let value: ExprId = parse_test(mut p)?
+    let end: u32 = p_prev_end(p)
+    p_push_stmt(mut p, 
+        .TypeAlias { name: name_id, type_params: move type_params, value },
+        Span.new(type_tok.start, end),
+    )
+}
+
+@inline
+priv fn aug_assign_op(k: TokenKind) -> Option<Operator> {
+    match k {
+        .PlusEqual => .Some(.Add),
+        .MinusEqual => .Some(.Sub),
+        .StarEqual => .Some(.Mult),
+        .DoubleStarEqual => .Some(.Pow),
+        .SlashEqual => .Some(.Div),
+        .DoubleSlashEqual => .Some(.FloorDiv),
+        .PercentEqual => .Some(.Mod),
+        .AtEqual => .Some(.MatMult),
+        .AmpEqual => .Some(.BitAnd),
+        .PipeEqual => .Some(.BitOr),
+        .CaretEqual => .Some(.BitXor),
+        .LShiftEqual => .Some(.LShift),
+        .RShiftEqual => .Some(.RShift),
+        _ => .None,
+    }
+}
+
+priv fn parse_expr_or_assign_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let stmt_start: u32 = p_peek_span(p).start
+    let started_paren: bool = p_peek(p) == .LParen
+    let lhs: ExprId = parse_testlist(mut p)?
+    let lhs_end: u32 = p_prev_end(p)
+
+    // Annotated assignment: `target: annotation [= value]`
+    if p_eat(mut p, .Colon) {
+        let is_simple_name: bool = if started_paren {
+            false
+        } else {
+            match p.mod.exprs[lhs.idx.to_u64()].kind {
+                .Name { .. } => true,
+                _ => false,
+            }
+        }
+        let ann: ExprId = parse_test(mut p)?
+        let val_opt: Option<ExprId> = if p_eat(mut p, .Equal) {
+            let v: ExprId = parse_testlist_or_yield(mut p)?
+            .Some(v)
+        } else {
+            .None
+        }
+        let end: u32 = p_prev_end(p)
+        set_expr_ctx(mut p, lhs, .Store)?
+        return p_push_stmt(mut p, 
+            .AnnAssign { target: lhs, annotation: ann, value: val_opt, simple: is_simple_name },
+            Span.new(stmt_start, end),
+        )
+    }
+
+    // Augmented assignment: `target += rhs`
+    let aug: Option<Operator> = aug_assign_op(p_peek(p))
+    if aug is .Some(op) {
+        let _ = p_advance(mut p)
+        let rhs: ExprId = parse_testlist_or_yield(mut p)?
+        let end: u32 = p_prev_end(p)
+        set_expr_ctx(mut p, lhs, .Store)?
+        return p_push_stmt(mut p, .AugAssign { target: lhs, op, value: rhs }, Span.new(stmt_start, end))
+    }
+
+    // Chained assignment: `a = b = value`
+    if p_peek(p) == .Equal {
+        let targets: Vec<ExprId> = Vec.with_capacity<ExprId>(2u64)
+        let cur: ExprId = lhs
+        while p_eat(mut p, .Equal) {
+            set_expr_ctx(mut p, cur, .Store)?
+            targets.push(cur)
+            cur = parse_testlist_or_yield(mut p)?
+        }
+        let end: u32 = p_prev_end(p)
+        return p_push_stmt(mut p, .Assign { targets: move targets, value: cur }, Span.new(stmt_start, end))
+    }
+
+    // Bare expression statement
+    p_push_stmt(mut p, .Expr { value: lhs }, Span.new(stmt_start, lhs_end))
+}
+
+// ---------------------------------------------------------------------------
+// Compound Statements: `if`, `while`, `for`, `with`, `try`, `def`, `class`
+// ---------------------------------------------------------------------------
+
+priv fn parse_if_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let if_tok: Token = p_expect(mut p, .KwIf, "'if'")?
+    let cond: ExprId = parse_named_expr(mut p)?
+    let _ = p_expect(mut p, .Colon, "':' after if condition")?
+    let body: Vec<StmtId> = parse_suite(mut p)?
+
+    // Collect `elif` clauses: `(elif_start, cond, elif_body)`
+    let elif_starts: Vec<u32> = Vec.new()
+    let elif_conds: Vec<ExprId> = Vec.new()
+    let elif_bodies: Vec<Vec<StmtId>> = Vec.new()
+
+    while p_peek(p) == .KwElif {
+        let etok: Token = p_advance(mut p)
+        let econd: ExprId = parse_named_expr(mut p)?
+        let _ = p_expect(mut p, .Colon, "':' after elif condition")?
+        let ebody: Vec<StmtId> = parse_suite(mut p)?
+        elif_starts.push(etok.start)
+        elif_conds.push(econd)
+        elif_bodies.push(move ebody)
+    }
+
+    let orelse: Vec<StmtId> = if p_eat(mut p, .KwElse) {
+        let _ = p_expect(mut p, .Colon, "':' after else")?
+        parse_suite(mut p)?
+    } else {
+        Vec.new()
+    }
+
+    // Compute exact end span matching CPython / RustPython
+    let end: u32 = if !orelse.is_empty() {
+        p_stmt_span(p, orelse[orelse.len() - 1u64]).end
+    } else if !elif_bodies.is_empty() {
+        let lb = elif_bodies[elif_bodies.len() - 1u64]
+        p_stmt_span(p, lb[lb.len() - 1u64]).end
+    } else {
+        p_stmt_span(p, body[body.len() - 1u64]).end
+    }
+
+    // Fold `elif` chain right-to-left into nested `StmtKind.If`
+    let tail: Vec<StmtId> = move orelse
+    let idx: u64 = elif_bodies.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let eb: Vec<StmtId> = std.mem.replace(mut elif_bodies[idx], Vec.new())
+        let ec: ExprId = elif_conds[idx]
+        let es: u32 = elif_starts[idx]
+        let nested: StmtId = p_push_stmt(mut p, .If { cond: ec, body: move eb, orelse: move tail }, Span.new(es, end))
+        let next_tail: Vec<StmtId> = Vec.with_capacity<StmtId>(1u64)
+        next_tail.push(nested)
+        tail = move next_tail
+    }
+
+    p_push_stmt(mut p, .If { cond, body: move body, orelse: move tail }, Span.new(if_tok.start, end))
+}
+
+priv fn parse_while_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let tok: Token = p_expect(mut p, .KwWhile, "'while'")?
+    let cond: ExprId = parse_named_expr(mut p)?
+    let _ = p_expect(mut p, .Colon, "':' after while condition")?
+    let body: Vec<StmtId> = parse_suite(mut p)?
+    let orelse: Vec<StmtId> = if p_eat(mut p, .KwElse) {
+        let _ = p_expect(mut p, .Colon, "':' after else")?
+        parse_suite(mut p)?
+    } else {
+        Vec.new()
+    }
+    let end: u32 = if !orelse.is_empty() {
+        p_stmt_span(p, orelse[orelse.len() - 1u64]).end
+    } else {
+        p_stmt_span(p, body[body.len() - 1u64]).end
+    }
+    p_push_stmt(mut p, .While { cond, body: move body, orelse: move orelse }, Span.new(tok.start, end))
+}
+
+priv fn parse_for_stmt(mut p: Parser, is_async: bool) -> StmtId fails { ParseError } {
+    let start: u32 = p_peek_span(p).start
+    if is_async {
+        let _ = p_expect(mut p, .KwAsync, "'async'")?
+    }
+    let _ = p_expect(mut p, .KwFor, "'for'")?
+    let target: ExprId = parse_expr_list(mut p)?
+    set_expr_ctx(mut p, target, .Store)?
+    let _ = p_expect(mut p, .KwIn, "'in'")?
+    let iter: ExprId = parse_testlist(mut p)?
+    let _ = p_expect(mut p, .Colon, "':' after for header")?
+    let body: Vec<StmtId> = parse_suite(mut p)?
+    let orelse: Vec<StmtId> = if p_eat(mut p, .KwElse) {
+        let _ = p_expect(mut p, .Colon, "':' after else")?
+        parse_suite(mut p)?
+    } else {
+        Vec.new()
+    }
+    let end: u32 = if !orelse.is_empty() {
+        p_stmt_span(p, orelse[orelse.len() - 1u64]).end
+    } else {
+        p_stmt_span(p, body[body.len() - 1u64]).end
+    }
+    if is_async {
+        p_push_stmt(mut p, .AsyncFor { target, iter, body: move body, orelse: move orelse }, Span.new(start, end))
+    } else {
+        p_push_stmt(mut p, .For { target, iter, body: move body, orelse: move orelse }, Span.new(start, end))
+    }
+}
+
+priv fn parse_with_item(mut p: Parser) -> WithItem fails { ParseError } {
+    let ctx_expr: ExprId = parse_test(mut p)?
+    let start: u32 = p_expr_span(p, ctx_expr).start
+    let end: u32 = p_expr_span(p, ctx_expr).end
+    let opt_vars: Option<ExprId> = if p_eat(mut p, .KwAs) {
+        let v: ExprId = parse_bitor(mut p)?
+        set_expr_ctx(mut p, v, .Store)?
+        end = p_expr_span(p, v).end
+        .Some(v)
+    } else {
+        .None
+    }
+    WithItem { context_expr: ctx_expr, optional_vars: opt_vars, span: Span.new(start, end) }
+}
+
+priv fn parse_with_stmt(mut p: Parser, is_async: bool) -> StmtId fails { ParseError } {
+    let start: u32 = p_peek_span(p).start
+    if is_async {
+        let _ = p_expect(mut p, .KwAsync, "'async'")?
+    }
+    let _ = p_expect(mut p, .KwWith, "'with'")?
+
+    let items: Vec<WithItem> = Vec.with_capacity<WithItem>(2u64)
+
+    // Support Python 3.10+ parenthesized `with (a as x, b as y):` via speculative parse
+    let parsed_paren_items: bool = false
+    if p_peek(p) == .LParen {
+        let saved_pos: u64 = p.pos
+        let saved_exprs: u64 = p.mod.exprs.len()
+        let try_items: Result<Vec<WithItem>, ParseError> = try {
+            let _ = p_advance(mut p)
+            let list: Vec<WithItem> = Vec.with_capacity<WithItem>(2u64)
+            while p_peek(p) != .RParen && p_peek(p) != .Eof {
+                let it: WithItem = parse_with_item(mut p)?
+                list.push(move it)
+                if !p_eat(mut p, .Comma) {
+                    break
+                }
+            }
+            if list.is_empty() {
+                fail ParseError.new(.SyntaxError, "empty parenthesized with items", p_peek_span(p))
+            }
+            let _ = p_expect(mut p, .RParen, "')'")?
+            if p_peek(p) != .Colon {
+                fail ParseError.new(.SyntaxError, "not parenthesized with-items", p_peek_span(p))
+            }
+            list
+        }
+        match try_items {
+            .Ok(list) => {
+                items = move list
+                parsed_paren_items = true
+            },
+            .Err(_) => {
+                p.pos = saved_pos
+                p.mod.exprs.truncate(saved_exprs)
+            },
+        }
+    }
+
+    if !parsed_paren_items {
+        while true {
+            let it: WithItem = parse_with_item(mut p)?
+            items.push(move it)
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+    }
+
+    let _ = p_expect(mut p, .Colon, "':' after with items")?
+    let body: Vec<StmtId> = parse_suite(mut p)?
+    let end: u32 = p_stmt_span(p, body[body.len() - 1u64]).end
+    if is_async {
+        p_push_stmt(mut p, .AsyncWith { items: move items, body: move body }, Span.new(start, end))
+    } else {
+        p_push_stmt(mut p, .With { items: move items, body: move body }, Span.new(start, end))
+    }
+}
+
+priv fn parse_try_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let try_tok: Token = p_expect(mut p, .KwTry, "'try'")?
+    let _ = p_expect(mut p, .Colon, "':' after try")?
+    let body: Vec<StmtId> = parse_suite(mut p)?
+
+    let handlers: Vec<ExceptHandler> = Vec.new()
+    let is_star: bool = false
+    let saw_handler: bool = false
+
+    while p_peek(p) == .KwExcept {
+        let ex_tok: Token = p_advance(mut p)
+        let cur_star: bool = p_eat(mut p, .Star)
+        if !saw_handler {
+            is_star = cur_star
+            saw_handler = true
+        } else if cur_star != is_star {
+            fail ParseError.new(.SyntaxError, "cannot have both 'except' and 'except*' on the same 'try'", ex_tok.span())
+        }
+
+        let exc_type: Option<ExprId> = .None
+        let exc_name: Option<str> = .None
+
+        if cur_star {
+            let t: ExprId = parse_test(mut p)?
+            if p_eat(mut p, .KwAs) {
+                let n_tok: Token = p_expect(mut p, .Name, "exception name after 'as'")?
+                exc_name = .Some(p_tok_str(p, n_tok))
+                exc_type = .Some(t)
+            } else if p_peek(p) == .Comma {
+                // PEP 758 unparenthesized tuple in except*
+                let elts: Vec<ExprId> = Vec.with_capacity<ExprId>(2u64)
+                elts.push(t)
+                let t_start: u32 = p_expr_span(p, t).start
+                let t_end: u32 = p_expr_span(p, t).end
+                while p_eat(mut p, .Comma) {
+                    t_end = p_prev_end(p)
+                    if p_peek(p) == .Colon { break }
+                    let nxt: ExprId = parse_test(mut p)?
+                    t_end = p_expr_span(p, nxt).end
+                    elts.push(nxt)
+                }
+                exc_type = .Some(p_push_expr(mut p, .Tuple { elts: move elts, ctx: .Load }, Span.new(t_start, t_end)))
+            } else {
+                exc_type = .Some(t)
+            }
+        } else if p_peek(p) != .Colon {
+            let t: ExprId = parse_test(mut p)?
+            if p_eat(mut p, .KwAs) {
+                let n_tok: Token = p_expect(mut p, .Name, "exception name after 'as'")?
+                exc_name = .Some(p_tok_str(p, n_tok))
+                exc_type = .Some(t)
+            } else if p_peek(p) == .Comma {
+                let elts: Vec<ExprId> = Vec.with_capacity<ExprId>(2u64)
+                elts.push(t)
+                let t_start: u32 = p_expr_span(p, t).start
+                let t_end: u32 = p_expr_span(p, t).end
+                while p_eat(mut p, .Comma) {
+                    t_end = p_prev_end(p)
+                    if p_peek(p) == .Colon { break }
+                    let nxt: ExprId = parse_test(mut p)?
+                    t_end = p_expr_span(p, nxt).end
+                    elts.push(nxt)
+                }
+                exc_type = .Some(p_push_expr(mut p, .Tuple { elts: move elts, ctx: .Load }, Span.new(t_start, t_end)))
+            } else {
+                exc_type = .Some(t)
+            }
+        }
+
+        let _ = p_expect(mut p, .Colon, "':' after except clause")?
+        let hbody: Vec<StmtId> = parse_suite(mut p)?
+        let hend: u32 = p_stmt_span(p, hbody[hbody.len() - 1u64]).end
+        handlers.push(ExceptHandler {
+            exc_type,
+            name: move exc_name,
+            body: move hbody,
+            span: Span.new(ex_tok.start, hend),
+        })
+    }
+
+    let orelse: Vec<StmtId> = if p_eat(mut p, .KwElse) {
+        if handlers.is_empty() {
+            fail ParseError.new(.SyntaxError, "'else' requires at least one 'except' clause", p_peek_span(p))
+        }
+        let _ = p_expect(mut p, .Colon, "':' after else")?
+        parse_suite(mut p)?
+    } else {
+        Vec.new()
+    }
+
+    let finalbody: Vec<StmtId> = if p_eat(mut p, .KwFinally) {
+        let _ = p_expect(mut p, .Colon, "':' after finally")?
+        parse_suite(mut p)?
+    } else {
+        Vec.new()
+    }
+
+    if handlers.is_empty() && finalbody.is_empty() {
+        fail ParseError.new(.SyntaxError, "expected 'except' or 'finally' block", p_peek_span(p))
+    }
+
+    let end: u32 = if !finalbody.is_empty() {
+        p_stmt_span(p, finalbody[finalbody.len() - 1u64]).end
+    } else if !orelse.is_empty() {
+        p_stmt_span(p, orelse[orelse.len() - 1u64]).end
+    } else {
+        handlers[handlers.len() - 1u64].span.end
+    }
+
+    if is_star {
+        p_push_stmt(mut p, 
+            .TryStar { body: move body, handlers: move handlers, orelse: move orelse, finalbody: move finalbody },
+            Span.new(try_tok.start, end),
+        )
+    } else {
+        p_push_stmt(mut p, 
+            .Try { body: move body, handlers: move handlers, orelse: move orelse, finalbody: move finalbody },
+            Span.new(try_tok.start, end),
+        )
+    }
+}
+
+priv fn parse_type_param_list(mut p: Parser) -> Vec<TypeParam> fails { ParseError } {
+    let _ = p_expect(mut p, .LBracket, "'[' for type parameters")?
+    let params: Vec<TypeParam> = Vec.with_capacity<TypeParam>(2u64)
+    while p_peek(p) != .RBracket && p_peek(p) != .Eof {
+        if p_peek(p) == .DoubleStar {
+            let ds: Token = p_advance(mut p)
+            let nm: Token = p_expect(mut p, .Name, "ParamSpec name")?
+            params.push(.ParamSpec { name: p_tok_str(p, nm), span: Span.new(ds.start, nm.end) })
+        } else if p_peek(p) == .Star {
+            let st: Token = p_advance(mut p)
+            let nm: Token = p_expect(mut p, .Name, "TypeVarTuple name")?
+            params.push(.TypeVarTuple { name: p_tok_str(p, nm), span: Span.new(st.start, nm.end) })
+        } else {
+            let nm: Token = p_expect(mut p, .Name, "TypeVar name")?
+            let end: u32 = nm.end
+            let bound: Option<ExprId> = if p_eat(mut p, .Colon) {
+                let b: ExprId = parse_test(mut p)?
+                end = p_expr_span(p, b).end
+                .Some(b)
+            } else {
+                .None
+            }
+            params.push(.TypeVar { name: p_tok_str(p, nm), bound, span: Span.new(nm.start, end) })
+        }
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    if params.is_empty() {
+        fail ParseError.new(.SyntaxError, "type parameter list cannot be empty", p_peek_span(p))
+    }
+    let _ = p_expect(mut p, .RBracket, "']' after type parameters")?
+    params
+}
+
+priv fn parse_decorated(mut p: Parser) -> StmtId fails { ParseError } {
+    let decorators: Vec<ExprId> = Vec.with_capacity<ExprId>(2u64)
+    while p_eat(mut p, .At) {
+        let dec: ExprId = parse_named_expr(mut p)?
+        let _ = p_expect(mut p, .Newline, "newline after decorator")?
+        while p_eat(mut p, .Newline) {}
+        decorators.push(dec)
+    }
+    let k: TokenKind = p_peek(p)
+    if k == .KwDef {
+        return parse_func_def(mut p, false, move decorators)?
+    }
+    if k == .KwAsync && p_peek_at(p, 1u64) == .KwDef {
+        return parse_func_def(mut p, true, move decorators)?
+    }
+    if k == .KwClass {
+        return parse_class_def(mut p, move decorators)?
+    }
+    fail ParseError.new(.SyntaxError, "expected 'def', 'async def', or 'class' after decorator", p_peek_span(p))
+}
+
+priv fn parse_func_def(mut p: Parser, is_async: bool, move decorator_list: Vec<ExprId>) -> StmtId fails { ParseError } {
+    // Span starts at `async` or `def` (not at `@decorator`), matching RustPython / CPython
+    let start: u32 = p_peek_span(p).start
+    if is_async {
+        let _ = p_expect(mut p, .KwAsync, "'async'")?
+    }
+    let _ = p_expect(mut p, .KwDef, "'def'")?
+    let name_tok: Token = p_expect(mut p, .Name, "function name")?
+    let name: str = p_tok_str(p, name_tok)
+    let type_params: Vec<TypeParam> = if p_peek(p) == .LBracket {
+        parse_type_param_list(mut p)?
+    } else {
+        Vec.new()
+    }
+    let lp: Token = p_expect(mut p, .LParen, "'(' after function name")?
+    let args: Arguments = if p_peek(p) == .RParen {
+        let rp: Token = p_advance(mut p)
+        Arguments.empty(Span.new(lp.start, rp.end))
+    } else {
+        let a: Arguments = parse_parameter_list(mut p, true, .RParen)?
+        let rp: Token = p_expect(mut p, .RParen, "')' after parameters")?
+        Arguments {
+            posonlyargs: move a.posonlyargs,
+            args: move a.args,
+            vararg: move a.vararg,
+            kwonlyargs: move a.kwonlyargs,
+            kwarg: move a.kwarg,
+            span: Span.new(lp.start, rp.end),
+        }
+    }
+    let returns: Option<ExprId> = if p_eat(mut p, .Arrow) {
+        .Some(parse_test(mut p)?)
+    } else {
+        .None
+    }
+    let _ = p_expect(mut p, .Colon, "':' after function signature")?
+    let body: Vec<StmtId> = parse_suite(mut p)?
+    let end: u32 = p_stmt_span(p, body[body.len() - 1u64]).end
+    if is_async {
+        p_push_stmt(mut p, 
+            .AsyncFunctionDef {
+                name: move name,
+                args: move args,
+                body: move body,
+                decorator_list: move decorator_list,
+                returns,
+                type_params: move type_params,
+            },
+            Span.new(start, end),
+        )
+    } else {
+        p_push_stmt(mut p, 
+            .FunctionDef {
+                name: move name,
+                args: move args,
+                body: move body,
+                decorator_list: move decorator_list,
+                returns,
+                type_params: move type_params,
+            },
+            Span.new(start, end),
+        )
+    }
+}
+
+priv fn parse_class_def(mut p: Parser, move decorator_list: Vec<ExprId>) -> StmtId fails { ParseError } {
+    let start: u32 = p_peek_span(p).start
+    let _ = p_expect(mut p, .KwClass, "'class'")?
+    let name_tok: Token = p_expect(mut p, .Name, "class name")?
+    let name: str = p_tok_str(p, name_tok)
+    let type_params: Vec<TypeParam> = if p_peek(p) == .LBracket {
+        parse_type_param_list(mut p)?
+    } else {
+        Vec.new()
+    }
+    let bases: Vec<ExprId> = Vec.new()
+    let keywords: Vec<Keyword> = Vec.new()
+    if p_peek(p) == .LParen {
+        let (b, kw, _) = parse_call_args(mut p)?
+        bases = move b
+        keywords = move kw
+    }
+    let _ = p_expect(mut p, .Colon, "':' after class header")?
+    let body: Vec<StmtId> = parse_suite(mut p)?
+    let end: u32 = p_stmt_span(p, body[body.len() - 1u64]).end
+    p_push_stmt(mut p, 
+        .ClassDef {
+            name: move name,
+            bases: move bases,
+            keywords: move keywords,
+            body: move body,
+            decorator_list: move decorator_list,
+            type_params: move type_params,
+        },
+        Span.new(start, end),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// PEP 634 Structural Pattern Matching (`match` / `case`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_match_stmt(mut p: Parser) -> StmtId fails { ParseError } {
+    let match_tok: Token = p_advance(mut p)
+    let first_subj: ExprId = parse_named_or_star(mut p)?
+    let subject: ExprId = if p_eat(mut p, .Comma) {
+        if p_peek(p) == .Colon {
+            first_subj
+        } else {
+            let s_start: u32 = p_expr_span(p, first_subj).start
+            let elts: Vec<ExprId> = Vec.with_capacity<ExprId>(3u64)
+            elts.push(first_subj)
+            let s_end: u32 = p_expr_span(p, first_subj).end
+            while p_peek(p) != .Colon && p_peek(p) != .Eof {
+                let nxt: ExprId = parse_named_or_star(mut p)?
+                s_end = p_expr_span(p, nxt).end
+                elts.push(nxt)
+                if !p_eat(mut p, .Comma) {
+                    break
+                }
+            }
+            p_push_expr(mut p, .Tuple { elts: move elts, ctx: .Load }, Span.new(s_start, s_end))
+        }
+    } else {
+        first_subj
+    }
+
+    let _ = p_expect(mut p, .Colon, "':' after match subject")?
+    let _ = p_expect(mut p, .Newline, "newline after match header")?
+    while p_eat(mut p, .Newline) {}
+    let _ = p_expect(mut p, .Indent, "indented case block")?
+
+    let cases: Vec<MatchCase> = Vec.with_capacity<MatchCase>(4u64)
+    while p_peek(p) != .Dedent && p_peek(p) != .Eof {
+        if p_eat(mut p, .Newline) {
+            continue
+        }
+        if !is_case_arm_start(p) {
+            fail ParseError.new(.SyntaxError, "expected 'case' inside match block", p_peek_span(p))
+        }
+        let case_tok: Token = p_advance(mut p)
+        let pat: PatternId = parse_patterns(mut p)?
+        let guard: Option<ExprId> = if p_eat(mut p, .KwIf) {
+            .Some(parse_named_expr(mut p)?)
+        } else {
+            .None
+        }
+        let _ = p_expect(mut p, .Colon, "':' after case pattern")?
+        let cbody: Vec<StmtId> = parse_suite(mut p)?
+        let cend: u32 = p_stmt_span(p, cbody[cbody.len() - 1u64]).end
+        cases.push(MatchCase {
+            pattern: pat,
+            guard,
+            body: move cbody,
+            span: Span.new(case_tok.start, cend),
+        })
+    }
+    let _ = p_expect(mut p, .Dedent, "dedent after match block")?
+    if cases.is_empty() {
+        fail ParseError.new(.SyntaxError, "match statement requires at least one case clause", match_tok.span())
+    }
+    let end: u32 = cases[cases.len() - 1u64].span.end
+    p_push_stmt(mut p, .Match { subject, cases: move cases }, Span.new(match_tok.start, end))
+}
+
+priv fn parse_patterns(mut p: Parser) -> PatternId fails { ParseError } {
+    let first: PatternId = parse_pattern(mut p)?
+    if !p_eat(mut p, .Comma) {
+        return first
+    }
+    let start: u32 = p_pattern_span(p, first).start
+    let pats: Vec<PatternId> = Vec.with_capacity<PatternId>(3u64)
+    pats.push(first)
+    let end: u32 = p_prev_end(p)
+    while p_peek(p) != .Colon && p_peek(p) != .KwIf && p_peek(p) != .Eof {
+        let nxt: PatternId = parse_pattern(mut p)?
+        end = p_pattern_span(p, nxt).end
+        pats.push(nxt)
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+        end = p_prev_end(p)
+    }
+    p_push_pattern(mut p, .MatchSequence { patterns: move pats }, Span.new(start, end))
+}
+
+priv fn parse_pattern(mut p: Parser) -> PatternId fails { ParseError } {
+    p_enter_depth(mut p)?
+    defer p_leave_depth(mut p)
+
+    let pat: PatternId = parse_or_pattern(mut p)?
+    if p_eat(mut p, .KwAs) {
+        let name_tok: Token = p_expect(mut p, .Name, "capture name after 'as'")?
+        let name: str = p_tok_str(p, name_tok)
+        if name == "_" {
+            fail ParseError.new(.SyntaxError, "cannot use '_' as an 'as' pattern target", name_tok.span())
+        }
+        let sp: Span = Span.new(p_pattern_span(p, pat).start, name_tok.end)
+        return p_push_pattern(mut p, .MatchAs { pattern: .Some(pat), name: .Some(move name) }, sp)
+    }
+    pat
+}
+
+priv fn parse_or_pattern(mut p: Parser) -> PatternId fails { ParseError } {
+    let first: PatternId = parse_closed_pattern(mut p)?
+    if p_peek(p) != .Pipe {
+        return first
+    }
+    let start: u32 = p_pattern_span(p, first).start
+    let pats: Vec<PatternId> = Vec.with_capacity<PatternId>(3u64)
+    pats.push(first)
+    let end: u32 = p_pattern_span(p, first).end
+    while p_eat(mut p, .Pipe) {
+        let nxt: PatternId = parse_closed_pattern(mut p)?
+        end = p_pattern_span(p, nxt).end
+        pats.push(nxt)
+    }
+    p_push_pattern(mut p, .MatchOr { patterns: move pats }, Span.new(start, end))
+}
+
+/// Parse a literal number/signed-number/complex expression allowed inside `MatchValue` or mapping keys.
+priv fn parse_pattern_number_expr(mut p: Parser) -> ExprId fails { ParseError } {
+    let left: ExprId = if p_peek(p) == .Minus {
+        let m_tok: Token = p_advance(mut p)
+        let num: ExprId = parse_unsigned_num_atom(mut p)?
+        let end: u32 = p_expr_span(p, num).end
+        p_push_expr(mut p, .UnaryOp { op: .USub, operand: num }, Span.new(m_tok.start, end))
+    } else {
+        parse_unsigned_num_atom(mut p)?
+    }
+    if p_peek(p) == .Plus || p_peek(p) == .Minus {
+        let op: Operator = if p_peek(p) == .Plus { .Add } else { .Sub }
+        let _ = p_advance(mut p)
+        let right: ExprId = parse_unsigned_num_atom(mut p)?
+        let sp: Span = Span.new(p_expr_span(p, left).start, p_expr_span(p, right).end)
+        return p_push_expr(mut p, .BinOp { left, op, right }, sp)
+    }
+    left
+}
+
+priv fn parse_unsigned_num_atom(mut p: Parser) -> ExprId fails { ParseError } {
+    let tok: Token = p_peek_tok(p)
+    match tok.kind {
+        .Int => {
+            p.pos += 1u64
+            let c: Constant = decode_int_token(p.source, tok)?
+            p_push_expr(mut p, .Constant { value: move c, kind: .None }, tok.span())
+        },
+        .Float => {
+            p.pos += 1u64
+            let f: f64 = decode_float_token(p.source, tok)?
+            p_push_expr(mut p, .Constant { value: .Float(f), kind: .None }, tok.span())
+        },
+        .Imag => {
+            p.pos += 1u64
+            let im: f64 = decode_imag_token(p.source, tok)?
+            p_push_expr(mut p, .Constant { value: .Complex { real: 0.0, imag: im }, kind: .None }, tok.span())
+        },
+        _ => fail ParseError.new(.SyntaxError, "expected numeric literal in pattern", tok.span()),
+    }
+}
+
+priv fn parse_closed_pattern(mut p: Parser) -> PatternId fails { ParseError } {
+    let tok: Token = p_peek_tok(p)
+    match tok.kind {
+        .KwNone => {
+            p.pos += 1u64
+            p_push_pattern(mut p, .MatchSingleton { value: .None }, tok.span())
+        },
+        .KwTrue => {
+            p.pos += 1u64
+            p_push_pattern(mut p, .MatchSingleton { value: .Bool(true) }, tok.span())
+        },
+        .KwFalse => {
+            p.pos += 1u64
+            p_push_pattern(mut p, .MatchSingleton { value: .Bool(false) }, tok.span())
+        },
+        .Int | .Float | .Imag | .Minus => {
+            let val: ExprId = parse_pattern_number_expr(mut p)?
+            let sp: Span = p_expr_span(p, val)
+            p_push_pattern(mut p, .MatchValue { value: val }, sp)
+        },
+        .String => {
+            let val: ExprId = parse_string_sequence(mut p)?
+            let sp: Span = p_expr_span(p, val)
+            p_push_pattern(mut p, .MatchValue { value: val }, sp)
+        },
+        .Star => {
+            p.pos += 1u64
+            let nm: Token = p_expect(mut p, .Name, "identifier after '*' in star pattern")?
+            let s: str = p_tok_str(p, nm)
+            let opt_name: Option<str> = if s == "_" { .None } else { .Some(move s) }
+            p_push_pattern(mut p, .MatchStar { name: move opt_name }, Span.new(tok.start, nm.end))
+        },
+        .LBracket => {
+            let lb: Token = p_advance(mut p)
+            let pats: Vec<PatternId> = Vec.new()
+            while p_peek(p) != .RBracket && p_peek(p) != .Eof {
+                pats.push(parse_pattern(mut p)?)
+                if !p_eat(mut p, .Comma) {
+                    break
+                }
+            }
+            let rb: Token = p_expect(mut p, .RBracket, "']' after sequence pattern")?
+            p_push_pattern(mut p, .MatchSequence { patterns: move pats }, Span.new(lb.start, rb.end))
+        },
+        .LParen => {
+            let lp: Token = p_advance(mut p)
+            if p_peek(p) == .RParen {
+                let rp: Token = p_advance(mut p)
+                return p_push_pattern(mut p, .MatchSequence { patterns: Vec.new() }, Span.new(lp.start, rp.end))
+            }
+            let first: PatternId = parse_pattern(mut p)?
+            if p_eat(mut p, .Comma) {
+                let pats: Vec<PatternId> = Vec.with_capacity<PatternId>(3u64)
+                pats.push(first)
+                while p_peek(p) != .RParen && p_peek(p) != .Eof {
+                    pats.push(parse_pattern(mut p)?)
+                    if !p_eat(mut p, .Comma) {
+                        break
+                    }
+                }
+                let rp: Token = p_expect(mut p, .RParen, "')' after sequence pattern")?
+                return p_push_pattern(mut p, .MatchSequence { patterns: move pats }, Span.new(lp.start, rp.end))
+            }
+            let _ = p_expect(mut p, .RParen, "')' after grouped pattern")?
+            first
+        },
+        .LBrace => parse_mapping_pattern(mut p)?,
+        .Name => parse_name_or_class_pattern(mut p)?,
+        _ => fail ParseError.new(.SyntaxError, "unexpected token in match pattern", tok.span()),
+    }
+}
+
+priv fn parse_mapping_pattern(mut p: Parser) -> PatternId fails { ParseError } {
+    let lb: Token = p_expect(mut p, .LBrace, "'{'")?
+    let keys: Vec<ExprId> = Vec.new()
+    let pats: Vec<PatternId> = Vec.new()
+    let rest: Option<str> = .None
+
+    while p_peek(p) != .RBrace && p_peek(p) != .Eof {
+        if p_eat(mut p, .DoubleStar) {
+            let rtok: Token = p_expect(mut p, .Name, "identifier after '**' in mapping pattern")?
+            let rname: str = p_tok_str(p, rtok)
+            if rname == "_" {
+                fail ParseError.new(.SyntaxError, "cannot use '_' as mapping '**' target", rtok.span())
+            }
+            rest = .Some(move rname)
+            let _ = p_eat(mut p, .Comma)
+            break
+        }
+        let key_expr: ExprId = parse_mapping_key(mut p)?
+        let _ = p_expect(mut p, .Colon, "':' in mapping pattern")?
+        let val_pat: PatternId = parse_pattern(mut p)?
+        keys.push(key_expr)
+        pats.push(val_pat)
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    let rb: Token = p_expect(mut p, .RBrace, "'}' after mapping pattern")?
+    p_push_pattern(mut p, 
+        .MatchMapping { keys: move keys, patterns: move pats, rest: move rest },
+        Span.new(lb.start, rb.end),
+    )
+}
+
+priv fn parse_mapping_key(mut p: Parser) -> ExprId fails { ParseError } {
+    let tok: Token = p_peek_tok(p)
+    match tok.kind {
+        .KwNone => { p.pos += 1u64; p_push_expr(mut p, .Constant { value: .None, kind: .None }, tok.span()) },
+        .KwTrue => { p.pos += 1u64; p_push_expr(mut p, .Constant { value: .Bool(true), kind: .None }, tok.span()) },
+        .KwFalse => { p.pos += 1u64; p_push_expr(mut p, .Constant { value: .Bool(false), kind: .None }, tok.span()) },
+        .String => parse_string_sequence(mut p)?,
+        .Int | .Float | .Imag | .Minus => parse_pattern_number_expr(mut p)?,
+        .Name => {
+            p.pos += 1u64
+            let expr: ExprId = p_push_expr(mut p, .Name { id: p_tok_str(p, tok), ctx: .Load }, tok.span())
+            if p_peek(p) != .Dot {
+                fail ParseError.new(.SyntaxError, "mapping pattern keys must be literals or dotted attributes", tok.span())
+            }
+            while p_eat(mut p, .Dot) {
+                let attr_tok: Token = p_expect(mut p, .Name, "attribute name")?
+                let sp: Span = Span.new(tok.start, attr_tok.end)
+                expr = p_push_expr(mut p, .Attribute { value: expr, attr: p_tok_str(p, attr_tok), ctx: .Load }, sp)
+            }
+            expr
+        },
+        _ => fail ParseError.new(.SyntaxError, "invalid key in mapping pattern", tok.span()),
+    }
+}
+
+priv fn parse_name_or_class_pattern(mut p: Parser) -> PatternId fails { ParseError } {
+    let first_tok: Token = p_expect(mut p, .Name, "pattern name")?
+    let first_name: str = p_tok_str(p, first_tok)
+
+    // Dotted attribute `a.b.c` -> `MatchClass` (if `(`) or `MatchValue`
+    if p_peek(p) == .Dot {
+        let cls: ExprId = p_push_expr(mut p, .Name { id: move first_name, ctx: .Load }, first_tok.span())
+        while p_eat(mut p, .Dot) {
+            let attr_tok: Token = p_expect(mut p, .Name, "attribute name in pattern")?
+            let sp: Span = Span.new(first_tok.start, attr_tok.end)
+            cls = p_push_expr(mut p, .Attribute { value: cls, attr: p_tok_str(p, attr_tok), ctx: .Load }, sp)
+        }
+        if p_peek(p) == .LParen {
+            return parse_class_pattern_args(mut p, cls, first_tok.start)?
+        }
+        let sp: Span = p_expr_span(p, cls)
+        return p_push_pattern(mut p, .MatchValue { value: cls }, sp)
+    }
+
+    // Simple class pattern `Point(x, y=0)`
+    if p_peek(p) == .LParen {
+        let cls: ExprId = p_push_expr(mut p, .Name { id: move first_name, ctx: .Load }, first_tok.span())
+        return parse_class_pattern_args(mut p, cls, first_tok.start)?
+    }
+
+    // Capture or wildcard `_`
+    let name_opt: Option<str> = if first_name == "_" { .None } else { .Some(move first_name) }
+    p_push_pattern(mut p, .MatchAs { pattern: .None, name: move name_opt }, first_tok.span())
+}
+
+priv fn parse_class_pattern_args(mut p: Parser, cls: ExprId, start: u32) -> PatternId fails { ParseError } {
+    let _ = p_expect(mut p, .LParen, "'('")?
+    let patterns: Vec<PatternId> = Vec.new()
+    let kwd_attrs: Vec<str> = Vec.new()
+    let kwd_patterns: Vec<PatternId> = Vec.new()
+    let seen_kwd: bool = false
+
+    while p_peek(p) != .RParen && p_peek(p) != .Eof {
+        if p_peek(p) == .Name && p_peek_at(p, 1u64) == .Equal {
+            let attr_tok: Token = p_advance(mut p)
+            let _ = p_advance(mut p)
+            let kpat: PatternId = parse_pattern(mut p)?
+            kwd_attrs.push(p_tok_str(p, attr_tok))
+            kwd_patterns.push(kpat)
+            seen_kwd = true
+        } else {
+            if seen_kwd {
+                fail ParseError.new(.SyntaxError, "positional patterns follow keyword patterns", p_peek_span(p))
+            }
+            patterns.push(parse_pattern(mut p)?)
+        }
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    let rp: Token = p_expect(mut p, .RParen, "')' after class pattern")?
+    p_push_pattern(mut p, 
+        .MatchClass {
+            cls,
+            patterns: move patterns,
+            kwd_attrs: move kwd_attrs,
+            kwd_patterns: move kwd_patterns,
+        },
+        Span.new(start, rp.end),
+    )
+}

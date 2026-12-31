@@ -1,0 +1,406 @@
+/// Core Python 3.12+ recursive-descent + Pratt parser state, public entrypoints,
+/// soft-keyword disambiguation, expression-context validation, and f-string sub-parsing.
+namespace python_ast
+
+/// Default maximum nesting depth for statements, expressions, and patterns.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// Mutable parser operating over a flat zero-copy token stream and flat AST arenas.
+priv struct Parser {
+    priv source: str,
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv mod: Module,
+    priv depth: u64,
+    priv max_depth: u64,
+}
+
+/// Parse a complete Python 3.12+ module from UTF-8 source text.
+pub fn parse_module(source: str) -> Module fails { ParseError } {
+    parse_module_with_depth(source, MAX_DEPTH)?
+}
+
+/// Parse a complete Python 3.12+ module with a custom recursion depth limit.
+pub fn parse_module_with_depth(source: str, max_depth: u64) -> Module fails { ParseError } {
+    let tokens: Vec<Token> = tokenize(source)?
+    let p: Parser = Parser {
+        source: source.clone(),
+        tokens: move tokens,
+        pos: 0u64,
+        mod: Module.with_capacity_for(source.len()),
+        depth: 0u64,
+        max_depth,
+    }
+    parse_module_body(mut p)?
+    p.mod
+}
+
+/// Validate UTF-8 bytes and parse a Python 3.12+ module.
+pub fn parse_bytes(data: [u8]) -> Module fails { ParseError } {
+    let src: str = std.text.from_utf8_slice(data) catch {
+        _ => fail ParseError.at(.LexError, "invalid UTF-8 in Python source", 0u64, data.len),
+    }
+    parse_module(src)?
+}
+
+/// Parse a single standalone Python 3.12+ expression (equivalent to `Mode::Expression`).
+pub fn parse_expr(source: str) -> (Module, ExprId) fails { ParseError } {
+    let tokens: Vec<Token> = tokenize(source)?
+    let p: Parser = Parser {
+        source: source.clone(),
+        tokens: move tokens,
+        pos: 0u64,
+        mod: Module.with_capacity_for(source.len()),
+        depth: 0u64,
+        max_depth: MAX_DEPTH,
+    }
+    while p_peek(p) == .Newline {
+        let _ = p_advance(mut p)
+    }
+    if p_peek(p) == .Eof {
+        fail ParseError.new(.UnexpectedEof, "expected expression, found EOF", p_peek_span(p))
+    }
+    let id: ExprId = parse_testlist(mut p)?
+    while p_peek(p) == .Newline {
+        let _ = p_advance(mut p)
+    }
+    if p_peek(p) != .Eof {
+        fail ParseError.new(.SyntaxError, "unexpected trailing token after expression", p_peek_span(p))
+    }
+    (move p.mod, id)
+}
+
+// ---------------------------------------------------------------------------
+// Token Cursor & Arena Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn p_peek(p: Parser) -> TokenKind {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind } else { .Eof }
+}
+
+@inline
+priv fn p_peek_at(p: Parser, offset: u64) -> TokenKind {
+    let idx: u64 = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+@inline
+priv fn p_peek_tok(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos]
+    } else {
+        let n: u32 = p.source.len().to_u32()
+        Token.new(.Eof, n, n)
+    }
+}
+
+@inline
+priv fn p_peek_span(p: Parser) -> Span {
+    p_peek_tok(p).span()
+}
+
+@inline
+priv fn p_prev_end(p: Parser) -> u32 {
+    if p.pos > 0u64 {
+        p.tokens[p.pos - 1u64].end
+    } else {
+        0u32
+    }
+}
+
+@inline
+priv fn p_advance(mut p: Parser) -> Token {
+    let tok: Token = p_peek_tok(p)
+    if p.pos < p.tokens.len() {
+        p.pos += 1u64
+    }
+    tok
+}
+
+@inline
+priv fn p_eat(mut p: Parser, kind: TokenKind) -> bool {
+    if p_peek(p) == kind {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_expect(mut p: Parser, kind: TokenKind, what: str) -> Token fails { ParseError } {
+    let tok: Token = p_peek_tok(p)
+    if tok.kind != kind {
+        if tok.kind == .Eof {
+            fail ParseError.new(.UnexpectedEof, "expected $what, found EOF", tok.span())
+        }
+        fail ParseError.new(.SyntaxError, "expected $what", tok.span())
+    }
+    p.pos += 1u64
+    tok
+}
+
+@inline
+priv fn p_tok_str(p: Parser, tok: Token) -> str {
+    let s: u64 = tok.start.to_u64()
+    let e: u64 = tok.end.to_u64()
+    p.source[s..e].clone()
+}
+
+@inline
+priv fn p_push_stmt(mut p: Parser, move kind: StmtKind, span: Span) -> StmtId {
+    p.mod.push_stmt(move kind, span)
+}
+
+@inline
+priv fn p_push_expr(mut p: Parser, move kind: ExprKind, span: Span) -> ExprId {
+    p.mod.push_expr(move kind, span)
+}
+
+@inline
+priv fn p_push_pattern(mut p: Parser, move kind: PatternKind, span: Span) -> PatternId {
+    p.mod.push_pattern(move kind, span)
+}
+
+@inline
+priv fn p_expr_span(p: Parser, id: ExprId) -> Span {
+    p.mod.exprs[id.idx.to_u64()].span
+}
+
+@inline
+priv fn p_stmt_span(p: Parser, id: StmtId) -> Span {
+    p.mod.stmts[id.idx.to_u64()].span
+}
+
+@inline
+priv fn p_pattern_span(p: Parser, id: PatternId) -> Span {
+    p.mod.patterns[id.idx.to_u64()].span
+}
+
+priv fn p_enter_depth(mut p: Parser) fails { ParseError } {
+    p.depth += 1u64
+    if p.depth > p.max_depth {
+        fail ParseError.new(.MaxDepthExceeded, "maximum nesting depth exceeded", p_peek_span(p))
+    }
+}
+
+@inline
+priv fn p_leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Soft-Keyword Disambiguation (PEP 634 & PEP 695)
+// ---------------------------------------------------------------------------
+
+/// Compare token `idx` (must be `.Name`) against a 4-byte ASCII keyword without allocating.
+@inline
+priv fn is_name_4(p: Parser, idx: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    if idx >= p.tokens.len() {
+        return false
+    }
+    let tok: Token = p.tokens[idx]
+    if tok.kind != .Name || tok.end - tok.start != 4u32 {
+        return false
+    }
+    let b: [u8] = p.source
+    let s: u64 = tok.start.to_u64()
+    b[s] == c0 && b[s + 1u64] == c1 && b[s + 2u64] == c2 && b[s + 3u64] == c3
+}
+
+/// Compare token `idx` (must be `.Name`) against a 5-byte ASCII keyword without allocating.
+@inline
+priv fn is_name_5(p: Parser, idx: u64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8) -> bool {
+    if idx >= p.tokens.len() {
+        return false
+    }
+    let tok: Token = p.tokens[idx]
+    if tok.kind != .Name || tok.end - tok.start != 5u32 {
+        return false
+    }
+    let b: [u8] = p.source
+    let s: u64 = tok.start.to_u64()
+    b[s] == c0
+        && b[s + 1u64] == c1
+        && b[s + 2u64] == c2
+        && b[s + 3u64] == c3
+        && b[s + 4u64] == c4
+}
+
+/// True if token at `p.pos` is soft keyword `match` introducing a `match subject:` statement.
+priv fn is_match_stmt_start(p: Parser) -> bool {
+    if !is_name_5(p, p.pos, 'm', 'a', 't', 'c', 'h') {
+        return false
+    }
+    let i: u64 = p.pos + 1u64
+    let n: u64 = p.tokens.len()
+    let nesting: u32 = 0u32
+    let first: bool = true
+    let seen_lambda: bool = false
+    while i < n {
+        let k: TokenKind = p.tokens[i].kind
+        if k == .Newline || k == .Eof {
+            return false
+        }
+        if k == .KwLambda && nesting == 0u32 {
+            seen_lambda = true
+        } else if k == .Colon && nesting == 0u32 {
+            if seen_lambda {
+                seen_lambda = false
+            } else if !first {
+                return true
+            }
+        } else if k == .LParen || k == .LBracket || k == .LBrace {
+            nesting += 1u32
+        } else if k == .RParen || k == .RBracket || k == .RBrace {
+            if nesting > 0u32 {
+                nesting -= 1u32
+            }
+        }
+        first = false
+        i += 1u64
+    }
+    false
+}
+
+/// True if token at `p.pos` is soft keyword `case` introducing a `case pattern:` arm.
+priv fn is_case_arm_start(p: Parser) -> bool {
+    is_name_4(p, p.pos, 'c', 'a', 's', 'e')
+}
+
+/// True if token at `p.pos` is soft keyword `type` introducing a PEP 695 `type X[...] = expr`.
+priv fn is_type_alias_start(p: Parser) -> bool {
+    if !is_name_4(p, p.pos, 't', 'y', 'p', 'e') {
+        return false
+    }
+    let n: u64 = p.tokens.len()
+    if p.pos + 2u64 >= n {
+        return false
+    }
+    if p.tokens[p.pos + 1u64].kind != .Name {
+        return false
+    }
+    let i: u64 = p.pos + 2u64
+    let nesting: u32 = 0u32
+    while i < n {
+        let k: TokenKind = p.tokens[i].kind
+        if k == .Newline || k == .Eof {
+            return false
+        }
+        if k == .Equal && nesting == 0u32 {
+            return true
+        }
+        if k == .LBracket {
+            nesting += 1u32
+        } else if k == .RBracket {
+            if nesting == 0u32 {
+                return false
+            }
+            nesting -= 1u32
+        } else if nesting == 0u32 {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Target Context Propagation (`Store` / `Del`)
+// ---------------------------------------------------------------------------
+
+/// Recursively set `ExprContext` (`Store` or `Del`) on an assignment/delete target expression,
+/// rejecting invalid targets (constants, calls, operators, etc.).
+priv fn set_expr_ctx(mut p: Parser, id: ExprId, ctx: ExprContext) fails { ParseError } {
+    let idx: u64 = id.idx.to_u64()
+    let sp: Span = p.mod.exprs[idx].span
+    let node: ExprNode = std.mem.replace(
+        mut p.mod.exprs[idx],
+        ExprNode { kind: .Constant { value: .None, kind: .None }, span: sp },
+    )
+    match move node.kind {
+        .Name { id: name, .. } => {
+            p.mod.exprs[idx] = ExprNode { kind: .Name { id: move name, ctx }, span: sp }
+        },
+        .Attribute { value, attr, .. } => {
+            p.mod.exprs[idx] = ExprNode { kind: .Attribute { value, attr: move attr, ctx }, span: sp }
+        },
+        .Subscript { value, slice, .. } => {
+            p.mod.exprs[idx] = ExprNode { kind: .Subscript { value, slice, ctx }, span: sp }
+        },
+        .Starred { value, .. } => {
+            if ctx == .Del {
+                p.mod.exprs[idx] = ExprNode { kind: .Starred { value, ctx }, span: sp }
+                fail ParseError.new(.SyntaxError, "cannot delete starred expression", sp)
+            }
+            set_expr_ctx(mut p, value, ctx)?
+            p.mod.exprs[idx] = ExprNode { kind: .Starred { value, ctx }, span: sp }
+        },
+        .List { elts, .. } => {
+            for e in elts {
+                set_expr_ctx(mut p, e, ctx)?
+            }
+            p.mod.exprs[idx] = ExprNode { kind: .List { elts: move elts, ctx }, span: sp }
+        },
+        .Tuple { elts, .. } => {
+            for e in elts {
+                set_expr_ctx(mut p, e, ctx)?
+            }
+            p.mod.exprs[idx] = ExprNode { kind: .Tuple { elts: move elts, ctx }, span: sp }
+        },
+        other => {
+            p.mod.exprs[idx] = ExprNode { kind: move other, span: sp }
+            let action: str = if ctx == .Del { "delete" } else { "assign to" }
+            fail ParseError.new(.SyntaxError, "cannot $action expression", sp)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-String Sub-Expression Parser Integration (Zero AST Copy)
+// ---------------------------------------------------------------------------
+
+/// Parse an f-string interpolation expression string directly into `p.mod`.
+priv fn parse_fstring_subexpr(mut p: Parser, expr_text: str, outer_span: Span) -> ExprId fails { ParseError } {
+    p_enter_depth(mut p)?
+    defer p_leave_depth(mut p)
+
+    let wrapped: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expr_text.len() + 2u64)
+    wrapped.push_byte('(')
+    wrapped.push_str(expr_text)
+    wrapped.push_byte(')')
+    let sub_src: str = wrapped.into_str() catch {
+        _ => fail ParseError.new(.FStringError, "invalid UTF-8 in f-string expression", outer_span),
+    }
+    let sub_tokens: Vec<Token> = tokenize(sub_src) catch {
+        err => fail ParseError.new(.FStringError, err.message, outer_span),
+    }
+
+    // Temporarily swap lexer state while keeping `p.mod` and `p.depth` intact
+    let saved_src: str = std.mem.replace(mut p.source, move sub_src)
+    let saved_toks: Vec<Token> = std.mem.replace(mut p.tokens, move sub_tokens)
+    let saved_pos: u64 = p.pos
+    p.pos = 0u64
+
+    let res: Result<ExprId, ParseError> = try {
+        let id: ExprId = parse_testlist(mut p)?
+        while p_peek(p) == .Newline {
+            let _ = p_advance(mut p)
+        }
+        if p_peek(p) != .Eof {
+            fail ParseError.new(.FStringError, "unexpected token inside f-string expression", outer_span)
+        }
+        id
+    }
+
+    p.source = move saved_src
+    p.tokens = move saved_toks
+    p.pos = saved_pos
+
+    match res {
+        .Ok(id) => id,
+        .Err(e) => fail ParseError.new(.FStringError, e.message, outer_span),
+    }
+}

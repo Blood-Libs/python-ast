@@ -1,0 +1,72 @@
+/// Source byte spans and structured lexer/parser diagnostics for `python_ast`.
+namespace python_ast
+
+/// Half-open UTF-8 byte range `[start, end)` in the source buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Construct a byte span `[start, end)`.
+@inline
+pub fn Span.new(start: u32, end: u32) -> Span {
+    Span { start, end }
+}
+
+/// Construct an empty span at offset 0.
+@inline
+pub fn Span.zero() -> Span {
+    Span { start: 0u32, end: 0u32 }
+}
+
+/// Merge two spans into `[a.start, b.end)`.
+@inline
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let s: u32 = if a.start <= b.start { a.start } else { b.start }
+    let e: u32 = if a.end >= b.end { a.end } else { b.end }
+    Span { start: s, end: e }
+}
+
+/// Byte length of the span.
+@inline
+pub fn Span.len(s: Span) -> u32 {
+    if s.end >= s.start { s.end - s.start } else { 0u32 }
+}
+
+/// Category of lexical or syntactic error.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    LexError,
+    IndentError,
+    TabError,
+    UnterminatedString,
+    InvalidEscape,
+    InvalidNumber,
+    FStringError,
+    SyntaxError,
+    UnexpectedEof,
+    MaxDepthExceeded,
+}
+
+/// Structured lexical or syntax error with exact byte span.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub kind: ErrorKind,
+    pub message: str,
+    pub span: Span,
+}
+
+/// Construct a `ParseError` at a `Span`.
+pub fn ParseError.new(kind: ErrorKind, message: str, span: Span) -> ParseError {
+    ParseError { kind, message: message.clone(), span }
+}
+
+/// Construct a `ParseError` from raw byte offsets.
+pub fn ParseError.at(kind: ErrorKind, message: str, start: u64, end: u64) -> ParseError {
+    ParseError {
+        kind,
+        message: message.clone(),
+        span: Span { start: start.to_u32(), end: end.to_u32() },
+    }
+}

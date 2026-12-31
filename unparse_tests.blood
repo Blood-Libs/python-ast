@@ -1,0 +1,46 @@
+/// Canonical unparser and parse -> unparse -> re-parse round-trip verification tests.
+namespace python_ast
+
+priv fn assert_expr_roundtrip(src: str, want_unparsed: str) fails { ParseError } {
+    let (m1, e1) = parse_expr(src)?
+    let out1: str = unparse_expr(m1, e1)
+    assert out1 == want_unparsed
+    let (m2, e2) = parse_expr(out1)?
+    let out2: str = unparse_expr(m2, e2)
+    assert out2 == out1
+}
+
+priv fn assert_module_roundtrip(src: str) fails { ParseError } {
+    let m1: Module = parse_module(src)?
+    let out1: str = unparse_module(m1)
+    let m2: Module = parse_module(out1)?
+    let out2: str = unparse_module(m2)
+    assert out2 == out1
+    assert m1.body.len() == m2.body.len()
+}
+
+test "unparse_expr_precedence_and_edge_cases" {
+    assert_expr_roundtrip("(a + b) * c", "(a + b) * c")?
+    assert_expr_roundtrip("a + (b * c)", "a + b * c")?
+    assert_expr_roundtrip("2 ** 3 ** 2", "2 ** 3 ** 2")?
+    assert_expr_roundtrip("(2 ** 3) ** 2", "(2 ** 3) ** 2")?
+    assert_expr_roundtrip("-2 ** 2", "-2 ** 2")?
+    assert_expr_roundtrip("(-2) ** 2", "(-2) ** 2")?
+    assert_expr_roundtrip("a and (b or c)", "a and (b or c)")?
+    assert_expr_roundtrip("(a and b) or c", "a and b or c")?
+    assert_expr_roundtrip("not (a and b)", "not (a and b)")?
+    assert_expr_roundtrip("1 .real", "1 .real")?
+    assert_expr_roundtrip("()", "()")?
+    assert_expr_roundtrip("(1,)", "1,")?
+    assert_expr_roundtrip("a[1:5:2]", "a[1:5:2]")?
+    assert_expr_roundtrip("a[::-1]", "a[::-1]")?
+    assert_expr_roundtrip("sum(x * 2 for x in xs if x > 0)", "sum(x * 2 for x in xs if x > 0)")?
+    assert_expr_roundtrip("lambda x, y=1: x + y", "lambda x, y=1: x + y")?
+    assert_expr_roundtrip("a if c else b", "a if c else b")?
+    assert_expr_roundtrip("f'val={x!r:.2f} {{ok}}'", "f'val={x!r:.2f} {{ok}}'")?
+}
+
+test "unparse_full_module_roundtrip" {
+    let src: str = "from __future__ import annotations\nimport math as m\nfrom .utils import helper\n\ntype Pair[T] = tuple[T, T]\n\n@dataclass\nclass Node[T](Base, frozen=True):\n    key: str\n    value: T\n\n    async def fetch(self, a: int, /, b: int = 1, *args: int, flag: bool = False, **kw: str) -> Pair[T]:\n        async with acquire(self.key) as conn:\n            async for item in conn.stream():\n                if (v := item.get(a)) is not None:\n                    yield v\n                elif flag:\n                    continue\n                else:\n                    break\n        return (self.value, self.value)\n\ndef dispatch(event: object) -> int:\n    match event:\n        case None | False:\n            return 0\n        case [head, *tail] if len(tail) > 0:\n            return len(tail)\n        case {'kind': 'add', 'x': x, **rest}:\n            return x\n        case Point(x, y=0) as pt:\n            return x\n        case _:\n            return -1\n\ndef safe_run(xs: list[int]) -> list[int]:\n    try:\n        out = [x * x for x in xs if x >= 0]\n        d = {str(x): x for x in out}\n        s = {x for x in out}\n        assert len(d) == len(s), 'mismatch'\n    except ValueError as err:\n        raise RuntimeError('failed') from err\n    else:\n        return out\n    finally:\n        pass\n\ndef handle_group() -> None:\n    try:\n        pass\n    except* OSError as eg:\n        del eg\n"
+    assert_module_roundtrip(src)?
+}

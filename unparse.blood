@@ -1,0 +1,1109 @@
+/// Canonical Python 3.12+ AST unparser (`unparse_module`, `unparse_stmt`, `unparse_expr`,
+/// `unparse_pattern`) producing valid, re-parseable Python source with exact precedence.
+namespace python_ast
+
+// Expression precedence levels matching CPython `ast.unparse` / `rustpython-ast`
+priv const PREC_TUPLE: u8 = 0u8
+priv const PREC_TEST: u8 = 1u8
+priv const PREC_OR: u8 = 2u8
+priv const PREC_AND: u8 = 3u8
+priv const PREC_NOT: u8 = 4u8
+priv const PREC_CMP: u8 = 5u8
+priv const PREC_BOR: u8 = 6u8
+priv const PREC_BXOR: u8 = 7u8
+priv const PREC_BAND: u8 = 8u8
+priv const PREC_SHIFT: u8 = 9u8
+priv const PREC_ARITH: u8 = 10u8
+priv const PREC_TERM: u8 = 11u8
+priv const PREC_FACTOR: u8 = 12u8
+priv const PREC_POWER: u8 = 13u8
+priv const PREC_AWAIT: u8 = 14u8
+priv const PREC_ATOM: u8 = 15u8
+
+/// Unparse a parsed `Module` into canonical Python 3 source code.
+pub fn unparse_module(m: Module) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(m.stmts.len() * 32u64 + 32u64)
+    for i in 0u64..m.body.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        write_stmt(m, m.body[i], 0u32, mut out)
+    }
+    out.into_str_lossy()
+}
+
+/// Unparse a single statement node into canonical Python 3 source code.
+pub fn unparse_stmt(m: Module, id: StmtId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_stmt(m, id, 0u32, mut out)
+    out.into_str_lossy()
+}
+
+/// Unparse a single expression node into canonical Python 3 source code.
+pub fn unparse_expr(m: Module, id: ExprId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_expr(m, id, PREC_TUPLE, mut out)
+    out.into_str_lossy()
+}
+
+/// Unparse a single structural pattern node into canonical Python 3 source code.
+pub fn unparse_pattern(m: Module, id: PatternId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    write_pattern(m, id, mut out)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Indentation & String / Bytes Escaping Helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_indent(level: u32, mut out: std.bytes.Bytes) {
+    let spaces: u64 = level.to_u64() * 4u64
+    for _ in 0u64..spaces {
+        out.push_byte(' ')
+    }
+}
+
+priv fn write_hex2(b: u8, mut out: std.bytes.Bytes) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(hex[(b >> 4u8).to_u64()])
+    out.push_byte(hex[(b & 0x0Fu8).to_u64()])
+}
+
+priv fn write_quoted_str(s: str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = s
+    let has_sq: bool = std.bytes.find_byte(bytes, 0u64, bytes.len, '\'') < bytes.len
+    let has_dq: bool = std.bytes.find_byte(bytes, 0u64, bytes.len, '"') < bytes.len
+    let q: u8 = if has_sq && !has_dq { '"' } else { '\'' }
+    out.push_byte(q)
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == q {
+            out.push_byte('\\')
+            out.push_byte(q)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out.push_str("\\x")
+            write_hex2(b, mut out)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(q)
+}
+
+priv fn write_bytes_repr(bs: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("b'")
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\'' {
+            out.push_str("\\'")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 || b >= 0x7Fu8 {
+            out.push_str("\\x")
+            write_hex2(b, mut out)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('\'')
+}
+
+priv fn write_float(f: f64, mut out: std.bytes.Bytes) {
+    if std.f64.is_infinite(f) {
+        if f < 0.0 {
+            out.push_str("-1e309")
+        } else {
+            out.push_str("1e309")
+        }
+        return
+    }
+    let s: str = std.text.show<f64>(f)
+    out.push_str(s)
+    // Ensure floats always have `.` or `e`/`E` so re-parsing produces Float rather than Int
+    let bs: [u8] = s
+    let has_dot_or_exp: bool = for i in 0u64..bs.len {
+        let c: u8 = bs[i]
+        if c == '.' || c == 'e' || c == 'E' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dot_or_exp {
+        out.push_str(".0")
+    }
+}
+
+priv fn write_constant(c: Constant, kind: Option<str>, mut out: std.bytes.Bytes) {
+    if kind is .Some(k) {
+        out.push_str(k)
+    }
+    match c {
+        .None => out.push_str("None"),
+        .Bool(b) => out.push_str(if b { "True" } else { "False" }),
+        .Int(v) => out.push_i64(v),
+        .BigInt(s) => out.push_str(s),
+        .Float(f) => write_float(f, mut out),
+        .Complex { real, imag } => {
+            if real == 0.0 {
+                write_float(imag, mut out)
+                out.push_byte('j')
+            } else {
+                out.push_byte('(')
+                write_float(real, mut out)
+                if imag >= 0.0 { out.push_byte('+') }
+                write_float(imag, mut out)
+                out.push_str("j)")
+            }
+        },
+        .Str(s) => write_quoted_str(s, mut out),
+        .Bytes(bs) => write_bytes_repr(bs.view_of(), mut out),
+        .Ellipsis => out.push_str("..."),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement Unparser
+// ---------------------------------------------------------------------------
+
+priv fn write_suite(m: Module, body: [StmtId], level: u32, mut out: std.bytes.Bytes) {
+    for i in 0u64..body.len {
+        out.push_byte('\n')
+        write_stmt(m, body[i], level + 1u32, mut out)
+    }
+}
+
+priv fn write_type_params(m: Module, params: [TypeParam], mut out: std.bytes.Bytes) {
+    if params.len == 0u64 {
+        return
+    }
+    out.push_byte('[')
+    for i in 0u64..params.len {
+        if i > 0u64 { out.push_str(", ") }
+        match params[i] {
+            .TypeVar { name, bound, .. } => {
+                out.push_str(name)
+                if bound is .Some(b) {
+                    out.push_str(": ")
+                    write_expr(m, b, PREC_TEST, mut out)
+                }
+            },
+            .ParamSpec { name, .. } => {
+                out.push_str("**")
+                out.push_str(name)
+            },
+            .TypeVarTuple { name, .. } => {
+                out.push_byte('*')
+                out.push_str(name)
+            },
+        }
+    }
+    out.push_byte(']')
+}
+
+priv fn write_arg(m: Module, a: Arg, mut out: std.bytes.Bytes) {
+    out.push_str(a.name)
+    if a.annotation is .Some(ann) {
+        out.push_str(": ")
+        write_expr(m, ann, PREC_TEST, mut out)
+    }
+}
+
+priv fn write_arg_with_default(m: Module, a: ArgWithDefault, mut out: std.bytes.Bytes) {
+    write_arg(m, a.def, mut out)
+    if a.default is .Some(def_val) {
+        out.push_byte('=')
+        write_expr(m, def_val, PREC_TEST, mut out)
+    }
+}
+
+priv fn write_arguments(m: Module, args: Arguments, mut out: std.bytes.Bytes) {
+    let first: bool = true
+    for i in 0u64..args.posonlyargs.len() {
+        if !first { out.push_str(", ") }
+        first = false
+        write_arg_with_default(m, args.posonlyargs[i], mut out)
+    }
+    if !args.posonlyargs.is_empty() {
+        out.push_str(", /")
+    }
+    for i in 0u64..args.args.len() {
+        if !first { out.push_str(", ") }
+        first = false
+        write_arg_with_default(m, args.args[i], mut out)
+    }
+    if args.vararg.is_some() || !args.kwonlyargs.is_empty() {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_byte('*')
+        if args.vararg is .Some(va) {
+            write_arg(m, va, mut out)
+        }
+    }
+    for i in 0u64..args.kwonlyargs.len() {
+        if !first { out.push_str(", ") }
+        first = false
+        write_arg_with_default(m, args.kwonlyargs[i], mut out)
+    }
+    if args.kwarg is .Some(kw) {
+        if !first { out.push_str(", ") }
+        out.push_str("**")
+        write_arg(m, kw, mut out)
+    }
+}
+
+priv fn write_decorators(m: Module, decs: [ExprId], level: u32, mut out: std.bytes.Bytes) {
+    for i in 0u64..decs.len {
+        write_indent(level, mut out)
+        out.push_byte('@')
+        write_expr(m, decs[i], PREC_TUPLE, mut out)
+        out.push_byte('\n')
+    }
+}
+
+priv fn write_func_def_common(
+    m: Module,
+    is_async: bool,
+    name: str,
+    args: Arguments,
+    body: [StmtId],
+    decs: [ExprId],
+    returns: Option<ExprId>,
+    type_params: [TypeParam],
+    level: u32,
+    mut out: std.bytes.Bytes,
+) {
+    write_decorators(m, decs, level, mut out)
+    write_indent(level, mut out)
+    if is_async {
+        out.push_str("async def ")
+    } else {
+        out.push_str("def ")
+    }
+    out.push_str(name)
+    write_type_params(m, type_params, mut out)
+    out.push_byte('(')
+    write_arguments(m, args, mut out)
+    out.push_byte(')')
+    if returns is .Some(ret) {
+        out.push_str(" -> ")
+        write_expr(m, ret, PREC_TEST, mut out)
+    }
+    out.push_byte(':')
+    write_suite(m, body, level, mut out)
+}
+
+priv fn write_try_common(
+    m: Module,
+    is_star: bool,
+    body: [StmtId],
+    handlers: [ExceptHandler],
+    orelse: [StmtId],
+    finalbody: [StmtId],
+    level: u32,
+    mut out: std.bytes.Bytes,
+) {
+    write_indent(level, mut out)
+    out.push_str("try:")
+    write_suite(m, body, level, mut out)
+    for i in 0u64..handlers.len {
+        out.push_byte('\n')
+        write_indent(level, mut out)
+        out.push_str(if is_star { "except*" } else { "except" })
+        let h = handlers[i]
+        if h.exc_type is .Some(et) {
+            out.push_byte(' ')
+            write_expr(m, et, PREC_TEST, mut out)
+            if h.name is .Some(nm) {
+                out.push_str(" as ")
+                out.push_str(nm)
+            }
+        }
+        out.push_byte(':')
+        write_suite(m, h.body.view_of(), level, mut out)
+    }
+    if orelse.len > 0u64 {
+        out.push_byte('\n')
+        write_indent(level, mut out)
+        out.push_str("else:")
+        write_suite(m, orelse, level, mut out)
+    }
+    if finalbody.len > 0u64 {
+        out.push_byte('\n')
+        write_indent(level, mut out)
+        out.push_str("finally:")
+        write_suite(m, finalbody, level, mut out)
+    }
+}
+
+priv fn write_stmt(m: Module, id: StmtId, level: u32, mut out: std.bytes.Bytes) {
+    let node = m.stmts[id.idx.to_u64()]
+    match node.kind {
+        .FunctionDef { name, args, body, decorator_list, returns, type_params } => {
+            write_func_def_common(
+                m, false, name, args, body.view_of(), decorator_list.view_of(), returns, type_params.view_of(), level, mut out,
+            )
+        },
+        .AsyncFunctionDef { name, args, body, decorator_list, returns, type_params } => {
+            write_func_def_common(
+                m, true, name, args, body.view_of(), decorator_list.view_of(), returns, type_params.view_of(), level, mut out,
+            )
+        },
+        .ClassDef { name, bases, keywords, body, decorator_list, type_params } => {
+            write_decorators(m, decorator_list.view_of(), level, mut out)
+            write_indent(level, mut out)
+            out.push_str("class ")
+            out.push_str(name)
+            write_type_params(m, type_params.view_of(), mut out)
+            if !bases.is_empty() || !keywords.is_empty() {
+                out.push_byte('(')
+                let first: bool = true
+                for i in 0u64..bases.len() {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    write_expr(m, bases[i], PREC_TEST, mut out)
+                }
+                for i in 0u64..keywords.len() {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    let kw = keywords[i]
+                    if kw.arg is .Some(a) {
+                        out.push_str(a)
+                        out.push_byte('=')
+                    } else {
+                        out.push_str("**")
+                    }
+                    write_expr(m, kw.value, PREC_TEST, mut out)
+                }
+                out.push_byte(')')
+            }
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+        },
+        .Return { value } => {
+            write_indent(level, mut out)
+            out.push_str("return")
+            if value is .Some(v) {
+                out.push_byte(' ')
+                write_expr(m, v, PREC_TUPLE, mut out)
+            }
+        },
+        .Delete { targets } => {
+            write_indent(level, mut out)
+            out.push_str("del ")
+            for i in 0u64..targets.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_expr(m, targets[i], PREC_TUPLE, mut out)
+            }
+        },
+        .Assign { targets, value } => {
+            write_indent(level, mut out)
+            for i in 0u64..targets.len() {
+                write_expr(m, targets[i], PREC_TUPLE, mut out)
+                out.push_str(" = ")
+            }
+            write_expr(m, value, PREC_TUPLE, mut out)
+        },
+        .TypeAlias { name, type_params, value } => {
+            write_indent(level, mut out)
+            out.push_str("type ")
+            write_expr(m, name, PREC_ATOM, mut out)
+            write_type_params(m, type_params.view_of(), mut out)
+            out.push_str(" = ")
+            write_expr(m, value, PREC_TEST, mut out)
+        },
+        .AugAssign { target, op, value } => {
+            write_indent(level, mut out)
+            write_expr(m, target, PREC_TEST, mut out)
+            out.push_byte(' ')
+            out.push_str(op.as_str())
+            out.push_str("= ")
+            write_expr(m, value, PREC_TUPLE, mut out)
+        },
+        .AnnAssign { target, annotation, value, simple } => {
+            write_indent(level, mut out)
+            if !simple && m.exprs[target.idx.to_u64()].kind is .Name { .. } {
+                out.push_byte('(')
+                write_expr(m, target, PREC_ATOM, mut out)
+                out.push_byte(')')
+            } else {
+                write_expr(m, target, PREC_ATOM, mut out)
+            }
+            out.push_str(": ")
+            write_expr(m, annotation, PREC_TEST, mut out)
+            if value is .Some(v) {
+                out.push_str(" = ")
+                write_expr(m, v, PREC_TUPLE, mut out)
+            }
+        },
+        .For { target, iter, body, orelse } => {
+            write_indent(level, mut out)
+            out.push_str("for ")
+            write_expr(m, target, PREC_TUPLE, mut out)
+            out.push_str(" in ")
+            write_expr(m, iter, PREC_TUPLE, mut out)
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+            if !orelse.is_empty() {
+                out.push_byte('\n')
+                write_indent(level, mut out)
+                out.push_str("else:")
+                write_suite(m, orelse.view_of(), level, mut out)
+            }
+        },
+        .AsyncFor { target, iter, body, orelse } => {
+            write_indent(level, mut out)
+            out.push_str("async for ")
+            write_expr(m, target, PREC_TUPLE, mut out)
+            out.push_str(" in ")
+            write_expr(m, iter, PREC_TUPLE, mut out)
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+            if !orelse.is_empty() {
+                out.push_byte('\n')
+                write_indent(level, mut out)
+                out.push_str("else:")
+                write_suite(m, orelse.view_of(), level, mut out)
+            }
+        },
+        .While { cond, body, orelse } => {
+            write_indent(level, mut out)
+            out.push_str("while ")
+            write_expr(m, cond, PREC_TUPLE, mut out)
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+            if !orelse.is_empty() {
+                out.push_byte('\n')
+                write_indent(level, mut out)
+                out.push_str("else:")
+                write_suite(m, orelse.view_of(), level, mut out)
+            }
+        },
+        .If { cond, body, orelse } => {
+            write_indent(level, mut out)
+            out.push_str("if ")
+            write_expr(m, cond, PREC_TUPLE, mut out)
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+            write_if_tail(m, orelse.view_of(), level, mut out)
+        },
+        .With { items, body } => {
+            write_indent(level, mut out)
+            out.push_str("with ")
+            write_with_items(m, items.view_of(), mut out)
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+        },
+        .AsyncWith { items, body } => {
+            write_indent(level, mut out)
+            out.push_str("async with ")
+            write_with_items(m, items.view_of(), mut out)
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+        },
+        .Match { subject, cases } => {
+            write_indent(level, mut out)
+            out.push_str("match ")
+            write_expr(m, subject, PREC_TUPLE, mut out)
+            out.push_byte(':')
+            for i in 0u64..cases.len() {
+                let c = cases[i]
+                out.push_byte('\n')
+                write_indent(level + 1u32, mut out)
+                out.push_str("case ")
+                write_pattern(m, c.pattern, mut out)
+                if c.guard is .Some(g) {
+                    out.push_str(" if ")
+                    write_expr(m, g, PREC_TUPLE, mut out)
+                }
+                out.push_byte(':')
+                write_suite(m, c.body.view_of(), level + 1u32, mut out)
+            }
+        },
+        .Raise { exc, cause } => {
+            write_indent(level, mut out)
+            out.push_str("raise")
+            if exc is .Some(e) {
+                out.push_byte(' ')
+                write_expr(m, e, PREC_TEST, mut out)
+                if cause is .Some(c) {
+                    out.push_str(" from ")
+                    write_expr(m, c, PREC_TEST, mut out)
+                }
+            }
+        },
+        .Try { body, handlers, orelse, finalbody } => {
+            write_try_common(m, false, body.view_of(), handlers.view_of(), orelse.view_of(), finalbody.view_of(), level, mut out)
+        },
+        .TryStar { body, handlers, orelse, finalbody } => {
+            write_try_common(m, true, body.view_of(), handlers.view_of(), orelse.view_of(), finalbody.view_of(), level, mut out)
+        },
+        .Assert { cond, msg } => {
+            write_indent(level, mut out)
+            out.push_str("assert ")
+            write_expr(m, cond, PREC_TEST, mut out)
+            if msg is .Some(ms) {
+                out.push_str(", ")
+                write_expr(m, ms, PREC_TEST, mut out)
+            }
+        },
+        .Import { names } => {
+            write_indent(level, mut out)
+            out.push_str("import ")
+            for i in 0u64..names.len() {
+                if i > 0u64 { out.push_str(", ") }
+                let al = names[i]
+                out.push_str(al.name)
+                if al.asname is .Some(an) {
+                    out.push_str(" as ")
+                    out.push_str(an)
+                }
+            }
+        },
+        .ImportFrom { module, names, level: dot_lvl } => {
+            write_indent(level, mut out)
+            out.push_str("from ")
+            for _ in 0u32..dot_lvl {
+                out.push_byte('.')
+            }
+            if module is .Some(mod_name) {
+                out.push_str(mod_name)
+            }
+            out.push_str(" import ")
+            for i in 0u64..names.len() {
+                if i > 0u64 { out.push_str(", ") }
+                let al = names[i]
+                out.push_str(al.name)
+                if al.asname is .Some(an) {
+                    out.push_str(" as ")
+                    out.push_str(an)
+                }
+            }
+        },
+        .Global { names } => {
+            write_indent(level, mut out)
+            out.push_str("global ")
+            for i in 0u64..names.len() {
+                if i > 0u64 { out.push_str(", ") }
+                out.push_str(names[i])
+            }
+        },
+        .Nonlocal { names } => {
+            write_indent(level, mut out)
+            out.push_str("nonlocal ")
+            for i in 0u64..names.len() {
+                if i > 0u64 { out.push_str(", ") }
+                out.push_str(names[i])
+            }
+        },
+        .Expr { value } => {
+            write_indent(level, mut out)
+            write_expr(m, value, PREC_TUPLE, mut out)
+        },
+        .Pass => {
+            write_indent(level, mut out)
+            out.push_str("pass")
+        },
+        .Break => {
+            write_indent(level, mut out)
+            out.push_str("break")
+        },
+        .Continue => {
+            write_indent(level, mut out)
+            out.push_str("continue")
+        },
+    }
+}
+
+priv fn write_if_tail(m: Module, orelse: [StmtId], level: u32, mut out: std.bytes.Bytes) {
+    if orelse.len == 0u64 {
+        return
+    }
+    if orelse.len == 1u64 {
+        let only = m.stmts[orelse[0u64].idx.to_u64()]
+        if only.kind is .If { cond, body, orelse: next_orelse } {
+            out.push_byte('\n')
+            write_indent(level, mut out)
+            out.push_str("elif ")
+            write_expr(m, cond, PREC_TUPLE, mut out)
+            out.push_byte(':')
+            write_suite(m, body.view_of(), level, mut out)
+            write_if_tail(m, next_orelse.view_of(), level, mut out)
+            return
+        }
+    }
+    out.push_byte('\n')
+    write_indent(level, mut out)
+    out.push_str("else:")
+    write_suite(m, orelse, level, mut out)
+}
+
+priv fn write_with_items(m: Module, items: [WithItem], mut out: std.bytes.Bytes) {
+    for i in 0u64..items.len {
+        if i > 0u64 { out.push_str(", ") }
+        let it = items[i]
+        write_expr(m, it.context_expr, PREC_TEST, mut out)
+        if it.optional_vars is .Some(v) {
+            out.push_str(" as ")
+            write_expr(m, v, PREC_TEST, mut out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expression Unparser (Precedence-Aware)
+// ---------------------------------------------------------------------------
+
+priv fn binop_unparse_prec(op: Operator) -> u8 {
+    match op {
+        .BitOr => PREC_BOR,
+        .BitXor => PREC_BXOR,
+        .BitAnd => PREC_BAND,
+        .LShift | .RShift => PREC_SHIFT,
+        .Add | .Sub => PREC_ARITH,
+        .Mult | .MatMult | .Div | .FloorDiv | .Mod => PREC_TERM,
+        .Pow => PREC_POWER,
+    }
+}
+
+priv fn write_comprehensions(m: Module, gens: [Comprehension], mut out: std.bytes.Bytes) {
+    for i in 0u64..gens.len {
+        let g = gens[i]
+        out.push_str(if g.is_async { " async for " } else { " for " })
+        write_expr(m, g.target, PREC_TUPLE, mut out)
+        out.push_str(" in ")
+        write_expr(m, g.iter, PREC_OR, mut out)
+        for j in 0u64..g.ifs.len() {
+            out.push_str(" if ")
+            write_expr(m, g.ifs[j], PREC_OR, mut out)
+        }
+    }
+}
+
+priv fn write_fstring_text(s: str, mut out: std.bytes.Bytes) {
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        if b == '{' {
+            out.push_str("{{")
+        } else if b == '}' {
+            out.push_str("}}")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\'' {
+            out.push_str("\\'")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn write_fstring_part(m: Module, id: ExprId, is_spec: bool, mut out: std.bytes.Bytes) {
+    let node = m.exprs[id.idx.to_u64()]
+    match node.kind {
+        .Constant { value: .Str(s), .. } => {
+            write_fstring_text(s, mut out)
+        },
+        .FormattedValue { value, conversion, format_spec } => {
+            let inner: std.bytes.Bytes = std.bytes.Bytes.new()
+            write_expr(m, value, PREC_TEST, mut inner)
+            let inner_s: str = inner.into_str_lossy()
+            if inner_s.starts_with("{") {
+                out.push_str("{ ")
+            } else {
+                out.push_byte('{')
+            }
+            out.push_str(inner_s)
+            match conversion {
+                .None => {},
+                .Str => out.push_str("!s"),
+                .Repr => out.push_str("!r"),
+                .Ascii => out.push_str("!a"),
+            }
+            if format_spec is .Some(sp) {
+                out.push_byte(':')
+                write_fstring_part(m, sp, true, mut out)
+            }
+            out.push_byte('}')
+        },
+        .JoinedStr { values } => {
+            if is_spec {
+                for i in 0u64..values.len() {
+                    write_fstring_part(m, values[i], true, mut out)
+                }
+            } else {
+                out.push_str("f'")
+                for i in 0u64..values.len() {
+                    write_fstring_part(m, values[i], false, mut out)
+                }
+                out.push_byte('\'')
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn write_expr(m: Module, id: ExprId, level: u8, mut out: std.bytes.Bytes) {
+    let node = m.exprs[id.idx.to_u64()]
+    match node.kind {
+        .BoolOp { op, values } => {
+            let prec: u8 = if op == .And { PREC_AND } else { PREC_OR }
+            let sep: str = if op == .And { " and " } else { " or " }
+            let group: bool = level > prec
+            if group { out.push_byte('(') }
+            for i in 0u64..values.len() {
+                if i > 0u64 { out.push_str(sep) }
+                write_expr(m, values[i], prec + 1u8, mut out)
+            }
+            if group { out.push_byte(')') }
+        },
+        .NamedExpr { target, value } => {
+            let group: bool = level > PREC_TUPLE
+            if group { out.push_byte('(') }
+            write_expr(m, target, PREC_ATOM, mut out)
+            out.push_str(" := ")
+            write_expr(m, value, PREC_TEST, mut out)
+            if group { out.push_byte(')') }
+        },
+        .BinOp { left, op, right } => {
+            let prec: u8 = binop_unparse_prec(op)
+            let right_assoc: bool = op == .Pow
+            let group: bool = level > prec
+            if group { out.push_byte('(') }
+            let lprec: u8 = if right_assoc { prec + 1u8 } else { prec }
+            let rprec: u8 = if right_assoc { prec } else { prec + 1u8 }
+            write_expr(m, left, lprec, mut out)
+            out.push_byte(' ')
+            out.push_str(op.as_str())
+            out.push_byte(' ')
+            write_expr(m, right, rprec, mut out)
+            if group { out.push_byte(')') }
+        },
+        .UnaryOp { op, operand } => {
+            let prec: u8 = if op == .Not { PREC_NOT } else { PREC_FACTOR }
+            let sym: str = match op {
+                .Invert => "~",
+                .Not => "not ",
+                .UAdd => "+",
+                .USub => "-",
+            }
+            let group: bool = level > prec
+            if group { out.push_byte('(') }
+            out.push_str(sym)
+            write_expr(m, operand, prec, mut out)
+            if group { out.push_byte(')') }
+        },
+        .Lambda { args, body } => {
+            let group: bool = level > PREC_TEST
+            if group { out.push_byte('(') }
+            let has_any: bool = !args.posonlyargs.is_empty()
+                || !args.args.is_empty()
+                || args.vararg.is_some()
+                || !args.kwonlyargs.is_empty()
+                || args.kwarg.is_some()
+            out.push_str(if has_any { "lambda " } else { "lambda" })
+            write_arguments(m, args, mut out)
+            out.push_str(": ")
+            write_expr(m, body, PREC_TEST, mut out)
+            if group { out.push_byte(')') }
+        },
+        .IfExp { cond, body, orelse } => {
+            let group: bool = level > PREC_TEST
+            if group { out.push_byte('(') }
+            write_expr(m, body, PREC_OR, mut out)
+            out.push_str(" if ")
+            write_expr(m, cond, PREC_OR, mut out)
+            out.push_str(" else ")
+            write_expr(m, orelse, PREC_TEST, mut out)
+            if group { out.push_byte(')') }
+        },
+        .Dict { keys, values } => {
+            out.push_byte('{')
+            for i in 0u64..values.len() {
+                if i > 0u64 { out.push_str(", ") }
+                if i < keys.len() && keys[i] is .Some(k) {
+                    write_expr(m, k, PREC_TEST, mut out)
+                    out.push_str(": ")
+                    write_expr(m, values[i], PREC_TEST, mut out)
+                } else {
+                    out.push_str("**")
+                    write_expr(m, values[i], PREC_BOR, mut out)
+                }
+            }
+            out.push_byte('}')
+        },
+        .Set { elts } => {
+            out.push_byte('{')
+            for i in 0u64..elts.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_expr(m, elts[i], PREC_TEST, mut out)
+            }
+            out.push_byte('}')
+        },
+        .ListComp { elt, generators } => {
+            out.push_byte('[')
+            write_expr(m, elt, PREC_TEST, mut out)
+            write_comprehensions(m, generators.view_of(), mut out)
+            out.push_byte(']')
+        },
+        .SetComp { elt, generators } => {
+            out.push_byte('{')
+            write_expr(m, elt, PREC_TEST, mut out)
+            write_comprehensions(m, generators.view_of(), mut out)
+            out.push_byte('}')
+        },
+        .DictComp { key, value, generators } => {
+            out.push_byte('{')
+            write_expr(m, key, PREC_TEST, mut out)
+            out.push_str(": ")
+            write_expr(m, value, PREC_TEST, mut out)
+            write_comprehensions(m, generators.view_of(), mut out)
+            out.push_byte('}')
+        },
+        .GeneratorExp { elt, generators } => {
+            out.push_byte('(')
+            write_expr(m, elt, PREC_TEST, mut out)
+            write_comprehensions(m, generators.view_of(), mut out)
+            out.push_byte(')')
+        },
+        .Await { value } => {
+            let group: bool = level > PREC_AWAIT
+            if group { out.push_byte('(') }
+            out.push_str("await ")
+            write_expr(m, value, PREC_ATOM, mut out)
+            if group { out.push_byte(')') }
+        },
+        .Yield { value } => {
+            out.push_str("(yield")
+            if value is .Some(v) {
+                out.push_byte(' ')
+                write_expr(m, v, PREC_TUPLE, mut out)
+            }
+            out.push_byte(')')
+        },
+        .YieldFrom { value } => {
+            out.push_str("(yield from ")
+            write_expr(m, value, PREC_TEST, mut out)
+            out.push_byte(')')
+        },
+        .Compare { left, ops, comparators } => {
+            let group: bool = level > PREC_CMP
+            if group { out.push_byte('(') }
+            write_expr(m, left, PREC_BOR, mut out)
+            for i in 0u64..ops.len() {
+                out.push_byte(' ')
+                out.push_str(ops[i].as_str())
+                out.push_byte(' ')
+                write_expr(m, comparators[i], PREC_BOR, mut out)
+            }
+            if group { out.push_byte(')') }
+        },
+        .Call { func, args, keywords } => {
+            write_expr(m, func, PREC_ATOM, mut out)
+            out.push_byte('(')
+            if args.len() == 1u64 && keywords.is_empty() && m.exprs[args[0u64].idx.to_u64()].kind is .GeneratorExp { elt, generators } {
+                write_expr(m, elt, PREC_TEST, mut out)
+                write_comprehensions(m, generators.view_of(), mut out)
+            } else {
+                let first: bool = true
+                for i in 0u64..args.len() {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    write_expr(m, args[i], PREC_TEST, mut out)
+                }
+                for i in 0u64..keywords.len() {
+                    if !first { out.push_str(", ") }
+                    first = false
+                    let kw = keywords[i]
+                    if kw.arg is .Some(a) {
+                        out.push_str(a)
+                        out.push_byte('=')
+                    } else {
+                        out.push_str("**")
+                    }
+                    write_expr(m, kw.value, PREC_TEST, mut out)
+                }
+            }
+            out.push_byte(')')
+        },
+        .FormattedValue { .. } => {
+            write_fstring_part(m, id, false, mut out)
+        },
+        .JoinedStr { values } => {
+            out.push_str("f'")
+            for i in 0u64..values.len() {
+                write_fstring_part(m, values[i], false, mut out)
+            }
+            out.push_byte('\'')
+        },
+        .Constant { value, kind } => {
+            write_constant(value, kind, mut out)
+        },
+        .Attribute { value, attr, .. } => {
+            write_expr(m, value, PREC_ATOM, mut out)
+            let is_int_lit: bool = match m.exprs[value.idx.to_u64()].kind {
+                .Constant { value: .Int(_) | .BigInt(_), .. } => true,
+                _ => false,
+            }
+            out.push_str(if is_int_lit { " ." } else { "." })
+            out.push_str(attr)
+        },
+        .Subscript { value, slice, .. } => {
+            write_expr(m, value, PREC_ATOM, mut out)
+            out.push_byte('[')
+            write_expr(m, slice, PREC_TUPLE, mut out)
+            out.push_byte(']')
+        },
+        .Starred { value, .. } => {
+            out.push_byte('*')
+            write_expr(m, value, PREC_BOR, mut out)
+        },
+        .Name { id: name, .. } => {
+            out.push_str(name)
+        },
+        .List { elts, .. } => {
+            out.push_byte('[')
+            for i in 0u64..elts.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_expr(m, elts[i], PREC_TEST, mut out)
+            }
+            out.push_byte(']')
+        },
+        .Tuple { elts, .. } => {
+            if elts.is_empty() {
+                out.push_str("()")
+            } else {
+                let group: bool = level > PREC_TUPLE
+                if group { out.push_byte('(') }
+                for i in 0u64..elts.len() {
+                    if i > 0u64 { out.push_str(", ") }
+                    write_expr(m, elts[i], PREC_TEST, mut out)
+                }
+                if elts.len() == 1u64 {
+                    out.push_byte(',')
+                }
+                if group { out.push_byte(')') }
+            }
+        },
+        .Slice { lower, upper, step } => {
+            if lower is .Some(l) {
+                write_expr(m, l, PREC_TEST, mut out)
+            }
+            out.push_byte(':')
+            if upper is .Some(u) {
+                write_expr(m, u, PREC_TEST, mut out)
+            }
+            if step is .Some(st) {
+                out.push_byte(':')
+                write_expr(m, st, PREC_TEST, mut out)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structural Pattern Unparser (PEP 634)
+// ---------------------------------------------------------------------------
+
+priv fn write_pattern(m: Module, id: PatternId, mut out: std.bytes.Bytes) {
+    let node = m.patterns[id.idx.to_u64()]
+    match node.kind {
+        .MatchValue { value } => {
+            write_expr(m, value, PREC_TEST, mut out)
+        },
+        .MatchSingleton { value } => {
+            write_constant(value, .None, mut out)
+        },
+        .MatchSequence { patterns } => {
+            out.push_byte('[')
+            for i in 0u64..patterns.len() {
+                if i > 0u64 { out.push_str(", ") }
+                write_pattern(m, patterns[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .MatchMapping { keys, patterns, rest } => {
+            out.push_byte('{')
+            let first: bool = true
+            for i in 0u64..keys.len() {
+                if !first { out.push_str(", ") }
+                first = false
+                write_expr(m, keys[i], PREC_TEST, mut out)
+                out.push_str(": ")
+                write_pattern(m, patterns[i], mut out)
+            }
+            if rest is .Some(r) {
+                if !first { out.push_str(", ") }
+                out.push_str("**")
+                out.push_str(r)
+            }
+            out.push_byte('}')
+        },
+        .MatchClass { cls, patterns, kwd_attrs, kwd_patterns } => {
+            write_expr(m, cls, PREC_ATOM, mut out)
+            out.push_byte('(')
+            let first: bool = true
+            for i in 0u64..patterns.len() {
+                if !first { out.push_str(", ") }
+                first = false
+                write_pattern(m, patterns[i], mut out)
+            }
+            for i in 0u64..kwd_attrs.len() {
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_str(kwd_attrs[i])
+                out.push_byte('=')
+                write_pattern(m, kwd_patterns[i], mut out)
+            }
+            out.push_byte(')')
+        },
+        .MatchStar { name } => {
+            out.push_byte('*')
+            if name is .Some(nm) {
+                out.push_str(nm)
+            } else {
+                out.push_byte('_')
+            }
+        },
+        .MatchAs { pattern, name } => {
+            if pattern is .Some(sub) {
+                write_pattern(m, sub, mut out)
+                if name is .Some(nm) {
+                    out.push_str(" as ")
+                    out.push_str(nm)
+                }
+            } else if name is .Some(nm) {
+                out.push_str(nm)
+            } else {
+                out.push_byte('_')
+            }
+        },
+        .MatchOr { patterns } => {
+            for i in 0u64..patterns.len() {
+                if i > 0u64 { out.push_str(" | ") }
+                write_pattern(m, patterns[i], mut out)
+            }
+        },
+    }
+}

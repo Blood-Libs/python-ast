@@ -1,0 +1,1286 @@
+/// Zero-copy Python 3.12+ `[u8]` lexer with 256-byte ASCII LUT, SIMD `std.bytes.find_byte*`
+/// scanning, CPython-exact `INDENT`/`DEDENT` + `TabError` tracking, implicit/explicit line
+/// joining, length+first-byte keyword dispatch, and PEP 701 f-string lexing.
+namespace python_ast
+
+// ---------------------------------------------------------------------------
+// O(1) 256-Byte ASCII Classification Lookup Table
+// ---------------------------------------------------------------------------
+
+priv const CLS_ID_START: u8 = 1u8
+priv const CLS_ID_CONT: u8 = 2u8
+priv const CLS_DIGIT: u8 = 4u8
+priv const CLS_HEX: u8 = 8u8
+priv const CLS_OCT: u8 = 16u8
+priv const CLS_BIN: u8 = 32u8
+priv const CLS_WS: u8 = 64u8
+priv const CLS_NON_ASCII: u8 = 128u8
+
+/// Static 256-byte classification LUT:
+/// - `64`: horizontal whitespace (`' '`, `'\t'`, `'\x0c'`)
+/// - `62` (`2|4|8|16|32`): `'0'..'1'` (id_cont + dec + hex + oct + bin)
+/// - `30` (`2|4|8|16`): `'2'..'7'` (id_cont + dec + hex + oct)
+/// - `14` (`2|4|8`): `'8'..'9'` (id_cont + dec + hex)
+/// - `11` (`1|2|8`): `'A'..'F'`, `'a'..'f'` (id_start + id_cont + hex)
+/// - `3`  (`1|2`): `'G'..'Z'`, `'g'..'z'`, `'_'` (id_start + id_cont)
+/// - `128`: non-ASCII UTF-8 bytes (`0x80..0xFF`)
+priv const ASCII_LUT: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    62u8, 62u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 14u8, 14u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 0u8, 0u8, 0u8, 0u8, 3u8,
+    0u8, 11u8, 11u8, 11u8, 11u8, 11u8, 11u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+    128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+]
+
+@inline
+priv fn is_ascii_digit(b: u8) -> bool {
+    (ASCII_LUT[b.to_u64()] & CLS_DIGIT) != 0u8
+}
+
+@inline
+priv fn is_ascii_id_start(b: u8) -> bool {
+    (ASCII_LUT[b.to_u64()] & CLS_ID_START) != 0u8
+}
+
+@inline
+priv fn is_ascii_id_cont(b: u8) -> bool {
+    (ASCII_LUT[b.to_u64()] & CLS_ID_CONT) != 0u8
+}
+
+@inline
+priv fn is_radix_digit(b: u8, mask: u8) -> bool {
+    (ASCII_LUT[b.to_u64()] & mask) != 0u8
+}
+
+priv fn is_unicode_id_start(c: std.text.Char) -> bool {
+    if c < 128u32 {
+        return is_ascii_id_start(c.to_u8())
+    }
+    std.text.is_alphabetic(c) || c == 0x2118u32 || c == 0x212Eu32 || c == 0x309Bu32 || c == 0x309Cu32
+}
+
+priv fn is_unicode_id_cont(c: std.text.Char) -> bool {
+    if c < 128u32 {
+        return is_ascii_id_cont(c.to_u8())
+    }
+    std.text.is_alphanumeric(c)
+        || c == 0x00B7u32
+        || c == 0x0387u32
+        || (c >= 0x0300u32 && c <= 0x036Fu32)
+        || c == 0x1369u32
+        || c == 0x203Fu32
+        || c == 0x2040u32
+        || c == 0xFF3Fu32
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Keyword Dispatch (Length + First Byte)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn eq2(b: [u8], s: u64, c0: u8, c1: u8) -> bool {
+    b[s] == c0 && b[s + 1u64] == c1
+}
+
+@inline
+priv fn eq3(b: [u8], s: u64, c0: u8, c1: u8, c2: u8) -> bool {
+    b[s] == c0 && b[s + 1u64] == c1 && b[s + 2u64] == c2
+}
+
+@inline
+priv fn eq4(b: [u8], s: u64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
+    b[s] == c0 && b[s + 1u64] == c1 && b[s + 2u64] == c2 && b[s + 3u64] == c3
+}
+
+@inline
+priv fn eq5(b: [u8], s: u64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8) -> bool {
+    b[s] == c0 && b[s + 1u64] == c1 && b[s + 2u64] == c2 && b[s + 3u64] == c3 && b[s + 4u64] == c4
+}
+
+@inline
+priv fn eq6(b: [u8], s: u64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8) -> bool {
+    b[s] == c0
+        && b[s + 1u64] == c1
+        && b[s + 2u64] == c2
+        && b[s + 3u64] == c3
+        && b[s + 4u64] == c4
+        && b[s + 5u64] == c5
+}
+
+@inline
+priv fn eq7(b: [u8], s: u64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8, c5: u8, c6: u8) -> bool {
+    b[s] == c0
+        && b[s + 1u64] == c1
+        && b[s + 2u64] == c2
+        && b[s + 3u64] == c3
+        && b[s + 4u64] == c4
+        && b[s + 5u64] == c5
+        && b[s + 6u64] == c6
+}
+
+@inline
+priv fn classify_keyword(b: [u8], s: u64, len: u64) -> TokenKind {
+    if len < 2u64 || len > 8u64 {
+        return .Name
+    }
+    let b0: u8 = b[s]
+    if len == 2u64 {
+        let b1: u8 = b[s + 1u64]
+        if b0 == 'i' {
+            if b1 == 'f' { return .KwIf }
+            if b1 == 'n' { return .KwIn }
+            if b1 == 's' { return .KwIs }
+            return .Name
+        }
+        if b0 == 'a' && b1 == 's' { return .KwAs }
+        if b0 == 'o' && b1 == 'r' { return .KwOr }
+        return .Name
+    }
+    if len == 3u64 {
+        if b0 == 'd' {
+            if eq2(b, s + 1u64, 'e', 'f') { return .KwDef }
+            if eq2(b, s + 1u64, 'e', 'l') { return .KwDel }
+            return .Name
+        }
+        if b0 == 'a' && eq2(b, s + 1u64, 'n', 'd') { return .KwAnd }
+        if b0 == 'f' && eq2(b, s + 1u64, 'o', 'r') { return .KwFor }
+        if b0 == 'n' && eq2(b, s + 1u64, 'o', 't') { return .KwNot }
+        if b0 == 't' && eq2(b, s + 1u64, 'r', 'y') { return .KwTry }
+        return .Name
+    }
+    if len == 4u64 {
+        if b0 == 'e' {
+            if eq3(b, s + 1u64, 'l', 'i', 'f') { return .KwElif }
+            if eq3(b, s + 1u64, 'l', 's', 'e') { return .KwElse }
+            return .Name
+        }
+        if b0 == 'N' && eq3(b, s + 1u64, 'o', 'n', 'e') { return .KwNone }
+        if b0 == 'T' && eq3(b, s + 1u64, 'r', 'u', 'e') { return .KwTrue }
+        if b0 == 'f' && eq3(b, s + 1u64, 'r', 'o', 'm') { return .KwFrom }
+        if b0 == 'p' && eq3(b, s + 1u64, 'a', 's', 's') { return .KwPass }
+        if b0 == 'w' && eq3(b, s + 1u64, 'i', 't', 'h') { return .KwWith }
+        return .Name
+    }
+    if len == 5u64 {
+        if b0 == 'a' {
+            if eq4(b, s + 1u64, 's', 'y', 'n', 'c') { return .KwAsync }
+            if eq4(b, s + 1u64, 'w', 'a', 'i', 't') { return .KwAwait }
+            return .Name
+        }
+        if b0 == 'F' && eq4(b, s + 1u64, 'a', 'l', 's', 'e') { return .KwFalse }
+        if b0 == 'b' && eq4(b, s + 1u64, 'r', 'e', 'a', 'k') { return .KwBreak }
+        if b0 == 'c' && eq4(b, s + 1u64, 'l', 'a', 's', 's') { return .KwClass }
+        if b0 == 'r' && eq4(b, s + 1u64, 'a', 'i', 's', 'e') { return .KwRaise }
+        if b0 == 'w' && eq4(b, s + 1u64, 'h', 'i', 'l', 'e') { return .KwWhile }
+        if b0 == 'y' && eq4(b, s + 1u64, 'i', 'e', 'l', 'd') { return .KwYield }
+        return .Name
+    }
+    if len == 6u64 {
+        if b0 == 'r' && eq5(b, s + 1u64, 'e', 't', 'u', 'r', 'n') { return .KwReturn }
+        if b0 == 'i' && eq5(b, s + 1u64, 'm', 'p', 'o', 'r', 't') { return .KwImport }
+        if b0 == 'e' && eq5(b, s + 1u64, 'x', 'c', 'e', 'p', 't') { return .KwExcept }
+        if b0 == 'a' && eq5(b, s + 1u64, 's', 's', 'e', 'r', 't') { return .KwAssert }
+        if b0 == 'g' && eq5(b, s + 1u64, 'l', 'o', 'b', 'a', 'l') { return .KwGlobal }
+        if b0 == 'l' && eq5(b, s + 1u64, 'a', 'm', 'b', 'd', 'a') { return .KwLambda }
+        return .Name
+    }
+    if len == 7u64 {
+        if b0 == 'f' && eq6(b, s + 1u64, 'i', 'n', 'a', 'l', 'l', 'y') { return .KwFinally }
+        return .Name
+    }
+    if b0 == 'c' && eq7(b, s + 1u64, 'o', 'n', 't', 'i', 'n', 'u', 'e') { return .KwContinue }
+    if b0 == 'n' && eq7(b, s + 1u64, 'o', 'n', 'l', 'o', 'c', 'a', 'l') { return .KwNonlocal }
+    .Name
+}
+
+// ---------------------------------------------------------------------------
+// String Prefix Detection & Fast SIMD / PEP 701 F-String Scanning
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn string_prefix_flag_1(b: u8) -> u8 {
+    if b == 'r' || b == 'R' { return STR_FLAG_RAW }
+    if b == 'b' || b == 'B' { return STR_FLAG_BYTES }
+    if b == 'f' || b == 'F' { return STR_FLAG_FSTRING }
+    if b == 'u' || b == 'U' { return STR_FLAG_UNICODE }
+    0u8
+}
+
+@inline
+priv fn string_prefix_flag_2(b0: u8, b1: u8) -> u8 {
+    let f0: u8 = string_prefix_flag_1(b0)
+    let f1: u8 = string_prefix_flag_1(b1)
+    if f0 == 0u8 || f1 == 0u8 || f0 == f1 {
+        return 0u8
+    }
+    // Only `r` can combine with `b` or `f` in Python 3.
+    if (f0 == STR_FLAG_RAW && (f1 == STR_FLAG_BYTES || f1 == STR_FLAG_FSTRING))
+        || (f1 == STR_FLAG_RAW && (f0 == STR_FLAG_BYTES || f0 == STR_FLAG_FSTRING))
+    {
+        return f0 | f1
+    }
+    0u8
+}
+
+/// Skip a nested string literal inside a PEP 701 f-string `{...}` expression.
+priv fn skip_nested_string(bytes: [u8], quote_pos: u64, n: u64, is_fstr: bool) -> u64 fails { ParseError } {
+    let q: u8 = bytes[quote_pos]
+    let triple: bool = quote_pos + 2u64 < n && bytes[quote_pos + 1u64] == q && bytes[quote_pos + 2u64] == q
+    let p: u64 = if triple { quote_pos + 3u64 } else { quote_pos + 1u64 }
+
+    if !is_fstr {
+        if !triple {
+            while p < n {
+                let hit: u64 = std.bytes.find_byte3(bytes, p, n, q, '\\', '\n')
+                if hit >= n {
+                    fail ParseError.at(.UnterminatedString, "unterminated string literal", quote_pos, n)
+                }
+                let c: u8 = bytes[hit]
+                if c == q {
+                    return hit + 1u64
+                }
+                if c == '\n' {
+                    fail ParseError.at(.UnterminatedString, "unterminated string literal", quote_pos, hit)
+                }
+                p = hit + 2u64
+                if p > n {
+                    fail ParseError.at(.UnterminatedString, "unterminated string literal", quote_pos, n)
+                }
+            }
+            fail ParseError.at(.UnterminatedString, "unterminated string literal", quote_pos, n)
+        } else {
+            while p < n {
+                let hit: u64 = std.bytes.find_byte2(bytes, p, n, q, '\\')
+                if hit >= n {
+                    fail ParseError.at(.UnterminatedString, "unterminated triple-quoted string literal", quote_pos, n)
+                }
+                if bytes[hit] == '\\' {
+                    p = hit + 2u64
+                    if p > n {
+                        fail ParseError.at(.UnterminatedString, "unterminated triple-quoted string literal", quote_pos, n)
+                    }
+                } else if hit + 2u64 < n && bytes[hit + 1u64] == q && bytes[hit + 2u64] == q {
+                    return hit + 3u64
+                } else {
+                    p = hit + 1u64
+                }
+            }
+            fail ParseError.at(.UnterminatedString, "unterminated triple-quoted string literal", quote_pos, n)
+        }
+    }
+
+    // Nested f-string (PEP 701)
+    while p < n {
+        let c: u8 = bytes[p]
+        if c == q {
+            if !triple {
+                return p + 1u64
+            }
+            if p + 2u64 < n && bytes[p + 1u64] == q && bytes[p + 2u64] == q {
+                return p + 3u64
+            }
+            p += 1u64
+        } else if c == '\\' {
+            p += 2u64
+            if p > n {
+                fail ParseError.at(.UnterminatedString, "unterminated nested f-string", quote_pos, n)
+            }
+        } else if c == '\n' && !triple {
+            fail ParseError.at(.UnterminatedString, "unterminated nested f-string", quote_pos, p)
+        } else if c == '{' {
+            if p + 1u64 < n && bytes[p + 1u64] == '{' {
+                p += 2u64
+            } else {
+                p = skip_fstring_expr_brace(bytes, p + 1u64, n, triple)?
+            }
+        } else if c == '}' {
+            if p + 1u64 < n && bytes[p + 1u64] == '}' {
+                p += 2u64
+            } else {
+                fail ParseError.at(.FStringError, "single '}' is not allowed in f-string", p, p + 1u64)
+            }
+        } else {
+            p += 1u64
+        }
+    }
+    fail ParseError.at(.UnterminatedString, "unterminated nested f-string", quote_pos, n)
+}
+
+/// Skip from just after `{` to just after its matching `}` inside an f-string (PEP 701 aware).
+priv fn skip_fstring_expr_brace(bytes: [u8], start_pos: u64, n: u64, allow_nl: bool) -> u64 fails { ParseError } {
+    let p: u64 = start_pos
+    let paren: u32 = 0u32
+    let in_spec: bool = false
+    while p < n {
+        let c: u8 = bytes[p]
+        if in_spec {
+            if c == '}' {
+                return p + 1u64
+            }
+            if c == '{' {
+                p = skip_fstring_expr_brace(bytes, p + 1u64, n, allow_nl)?
+                continue
+            }
+            if c == '\\' {
+                p += 2u64
+                if p > n {
+                    fail ParseError.at(.FStringError, "unterminated f-string format spec", start_pos, n)
+                }
+                continue
+            }
+            if c == '\n' && !allow_nl {
+                fail ParseError.at(.FStringError, "unterminated f-string format spec", start_pos, p)
+            }
+            p += 1u64
+            continue
+        }
+
+        if c == '}' && paren == 0u32 {
+            return p + 1u64
+        }
+        if c == ':' && paren == 0u32 {
+            // `:=` walrus operator is NOT a format spec
+            if p + 1u64 < n && bytes[p + 1u64] == '=' {
+                p += 2u64
+                continue
+            }
+            in_spec = true
+            p += 1u64
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' {
+            paren += 1u32
+            p += 1u64
+            continue
+        }
+        if c == ')' || c == ']' || c == '}' {
+            if paren == 0u32 {
+                fail ParseError.at(.FStringError, "unmatched closing delimiter in f-string", p, p + 1u64)
+            }
+            paren -= 1u32
+            p += 1u64
+            continue
+        }
+        if c == '\'' || c == '"' {
+            p = skip_nested_string(bytes, p, n, false)?
+            continue
+        }
+        if c == '#' {
+            // Comment inside multiline/PEP 701 f-string expression
+            let nl: u64 = std.bytes.find_byte(bytes, p + 1u64, n, '\n')
+            if nl >= n {
+                fail ParseError.at(.FStringError, "unterminated f-string expression", start_pos, n)
+            }
+            p = nl + 1u64
+            continue
+        }
+        // Check prefixed nested string inside f-string expression (e.g. `f"{f'hi'}"` or `f"{r'x'}"`)
+        if is_ascii_id_start(c) {
+            let f1: u8 = string_prefix_flag_1(c)
+            if f1 != 0u8 {
+                if p + 1u64 < n && (bytes[p + 1u64] == '\'' || bytes[p + 1u64] == '"') {
+                    p = skip_nested_string(bytes, p + 1u64, n, (f1 & STR_FLAG_FSTRING) != 0u8)?
+                    continue
+                }
+                if p + 2u64 < n && (bytes[p + 2u64] == '\'' || bytes[p + 2u64] == '"') {
+                    let f2: u8 = string_prefix_flag_2(c, bytes[p + 1u64])
+                    if f2 != 0u8 {
+                        p = skip_nested_string(bytes, p + 2u64, n, (f2 & STR_FLAG_FSTRING) != 0u8)?
+                        continue
+                    }
+                }
+            }
+            // Skip whole identifier so `a_f"..."` doesn't mistakenly trigger string prefix
+            p += 1u64
+            while p < n && is_ascii_id_cont(bytes[p]) {
+                p += 1u64
+            }
+            continue
+        }
+        p += 1u64
+    }
+    fail ParseError.at(.FStringError, "unclosed '{' in f-string", start_pos, n)
+}
+
+/// Scan a complete string/bytes/f-string token starting at `tok_start` with opening quote at `quote_pos`.
+priv fn scan_string_token(
+    bytes: [u8],
+    n: u64,
+    tok_start: u64,
+    quote_pos: u64,
+    base_flags: u8,
+) -> (Token, u64) fails { ParseError } {
+    let q: u8 = bytes[quote_pos]
+    let flags: u8 = base_flags
+    if q == '\'' {
+        flags = flags | STR_FLAG_SINGLE_QUOTE
+    }
+    let triple: bool = quote_pos + 2u64 < n && bytes[quote_pos + 1u64] == q && bytes[quote_pos + 2u64] == q
+    if triple {
+        flags = flags | STR_FLAG_TRIPLE
+    }
+    let p: u64 = if triple { quote_pos + 3u64 } else { quote_pos + 1u64 }
+    let is_fstr: bool = (flags & STR_FLAG_FSTRING) != 0u8
+
+    if !is_fstr {
+        if !triple {
+            while p < n {
+                let hit: u64 = std.bytes.find_byte3(bytes, p, n, q, '\\', '\n')
+                if hit >= n {
+                    fail ParseError.at(.UnterminatedString, "unterminated string literal", tok_start, n)
+                }
+                let c: u8 = bytes[hit]
+                if c == q {
+                    let end: u64 = hit + 1u64
+                    return (Token.with_flags(.String, flags, tok_start.to_u32(), end.to_u32()), end)
+                }
+                if c == '\n' {
+                    fail ParseError.at(.UnterminatedString, "unterminated string literal", tok_start, hit)
+                }
+                // Backslash escape
+                flags = flags | STR_FLAG_HAS_ESCAPE
+                if hit + 1u64 >= n {
+                    fail ParseError.at(.UnterminatedString, "unterminated string literal", tok_start, n)
+                }
+                if bytes[hit + 1u64] == '\r' && hit + 2u64 < n && bytes[hit + 2u64] == '\n' {
+                    p = hit + 3u64
+                } else {
+                    p = hit + 2u64
+                }
+            }
+            fail ParseError.at(.UnterminatedString, "unterminated string literal", tok_start, n)
+        } else {
+            while p < n {
+                let hit: u64 = std.bytes.find_byte2(bytes, p, n, q, '\\')
+                if hit >= n {
+                    fail ParseError.at(.UnterminatedString, "unterminated triple-quoted string literal", tok_start, n)
+                }
+                if bytes[hit] == '\\' {
+                    flags = flags | STR_FLAG_HAS_ESCAPE
+                    if hit + 1u64 >= n {
+                        fail ParseError.at(.UnterminatedString, "unterminated triple-quoted string literal", tok_start, n)
+                    }
+                    if bytes[hit + 1u64] == '\r' && hit + 2u64 < n && bytes[hit + 2u64] == '\n' {
+                        p = hit + 3u64
+                    } else {
+                        p = hit + 2u64
+                    }
+                } else if hit + 2u64 < n && bytes[hit + 1u64] == q && bytes[hit + 2u64] == q {
+                    let end: u64 = hit + 3u64
+                    return (Token.with_flags(.String, flags, tok_start.to_u32(), end.to_u32()), end)
+                } else {
+                    p = hit + 1u64
+                }
+            }
+            fail ParseError.at(.UnterminatedString, "unterminated triple-quoted string literal", tok_start, n)
+        }
+    }
+
+    // F-string scanner (supports both Python 3.11 and PEP 701 3.12 nested quotes & expressions)
+    while p < n {
+        let c: u8 = bytes[p]
+        if c == q {
+            if !triple {
+                let end: u64 = p + 1u64
+                return (Token.with_flags(.String, flags, tok_start.to_u32(), end.to_u32()), end)
+            }
+            if p + 2u64 < n && bytes[p + 1u64] == q && bytes[p + 2u64] == q {
+                let end: u64 = p + 3u64
+                return (Token.with_flags(.String, flags, tok_start.to_u32(), end.to_u32()), end)
+            }
+            p += 1u64
+        } else if c == '\\' {
+            flags = flags | STR_FLAG_HAS_ESCAPE
+            if p + 1u64 >= n {
+                fail ParseError.at(.UnterminatedString, "unterminated f-string literal", tok_start, n)
+            }
+            if bytes[p + 1u64] == '\r' && p + 2u64 < n && bytes[p + 2u64] == '\n' {
+                p += 3u64
+            } else {
+                p += 2u64
+            }
+        } else if c == '\n' && !triple {
+            fail ParseError.at(.UnterminatedString, "unterminated f-string literal", tok_start, p)
+        } else if c == '{' {
+            flags = flags | STR_FLAG_HAS_BRACE
+            if p + 1u64 < n && bytes[p + 1u64] == '{' {
+                p += 2u64
+            } else {
+                p = skip_fstring_expr_brace(bytes, p + 1u64, n, triple)?
+            }
+        } else if c == '}' {
+            flags = flags | STR_FLAG_HAS_BRACE
+            if p + 1u64 < n && bytes[p + 1u64] == '}' {
+                p += 2u64
+            } else {
+                fail ParseError.at(.FStringError, "single '}' is not allowed in f-string", p, p + 1u64)
+            }
+        } else {
+            p += 1u64
+        }
+    }
+    fail ParseError.at(.UnterminatedString, "unterminated f-string literal", tok_start, n)
+}
+
+// ---------------------------------------------------------------------------
+// Numeric Literal Scanning
+// ---------------------------------------------------------------------------
+
+/// Scan digits in a given radix (`mask` = `CLS_DIGIT`/`CLS_HEX`/`CLS_OCT`/`CLS_BIN`) with `_` rules.
+priv fn scan_digits(
+    bytes: [u8],
+    start: u64,
+    n: u64,
+    mask: u8,
+) -> (u64, bool, bool) fails { ParseError } {
+    let p: u64 = start
+    let saw_digit: bool = false
+    let saw_underscore: bool = false
+    let prev_underscore: bool = false
+    while p < n {
+        let c: u8 = bytes[p]
+        if is_radix_digit(c, mask) {
+            saw_digit = true
+            prev_underscore = false
+            p += 1u64
+        } else if c == '_' {
+            if prev_underscore {
+                fail ParseError.at(.InvalidNumber, "consecutive underscores in numeric literal", p, p + 1u64)
+            }
+            saw_underscore = true
+            prev_underscore = true
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if prev_underscore {
+        fail ParseError.at(.InvalidNumber, "trailing underscore in numeric literal", p - 1u64, p)
+    }
+    (p, saw_digit, saw_underscore)
+}
+
+/// Scan integer, float, or imaginary numeric literal starting at `start`.
+priv fn scan_number_token(bytes: [u8], start: u64, n: u64) -> (Token, u64) fails { ParseError } {
+    let p: u64 = start
+    let flags: u8 = NUM_BASE_DEC
+
+    // Leading dot float (e.g. `.5`, `.25e-2`, `.5j`)
+    if bytes[p] == '.' {
+        let (p1, saw_frac, us1) = scan_digits(bytes, p + 1u64, n, CLS_DIGIT)?
+        if !saw_frac {
+            fail ParseError.at(.InvalidNumber, "invalid float literal", start, p1)
+        }
+        p = p1
+        if us1 { flags = flags | NUM_FLAG_UNDERSCORE }
+        if p < n && (bytes[p] == 'e' || bytes[p] == 'E') {
+            p += 1u64
+            if p < n && (bytes[p] == '+' || bytes[p] == '-') {
+                p += 1u64
+            }
+            let (p2, saw_exp, us2) = scan_digits(bytes, p, n, CLS_DIGIT)?
+            if !saw_exp || (p < n && bytes[p] == '_') {
+                fail ParseError.at(.InvalidNumber, "invalid exponent in float literal", start, p2)
+            }
+            p = p2
+            if us2 { flags = flags | NUM_FLAG_UNDERSCORE }
+        }
+        if p < n && (bytes[p] == 'j' || bytes[p] == 'J') {
+            p += 1u64
+            return (Token.with_flags(.Imag, flags, start.to_u32(), p.to_u32()), p)
+        }
+        return (Token.with_flags(.Float, flags, start.to_u32(), p.to_u32()), p)
+    }
+
+    // Radix-prefixed integers: `0x`, `0o`, `0b`
+    if bytes[p] == '0' && p + 1u64 < n {
+        let b1: u8 = bytes[p + 1u64]
+        let base_flag: u8 = 0u8
+        let mask: u8 = 0u8
+        if b1 == 'x' || b1 == 'X' {
+            base_flag = NUM_BASE_HEX
+            mask = CLS_HEX
+        } else if b1 == 'o' || b1 == 'O' {
+            base_flag = NUM_BASE_OCT
+            mask = CLS_OCT
+        } else if b1 == 'b' || b1 == 'B' {
+            base_flag = NUM_BASE_BIN
+            mask = CLS_BIN
+        }
+        if mask != 0u8 {
+            p += 2u64
+            if p < n && bytes[p] == '_' {
+                p += 1u64
+                flags = flags | NUM_FLAG_UNDERSCORE
+            }
+            let (p1, saw_d, us) = scan_digits(bytes, p, n, mask)?
+            if !saw_d {
+                fail ParseError.at(.InvalidNumber, "invalid prefixed integer literal", start, p1)
+            }
+            if us { flags = flags | NUM_FLAG_UNDERSCORE }
+            flags = flags | base_flag
+            return (Token.with_flags(.Int, flags, start.to_u32(), p1.to_u32()), p1)
+        }
+    }
+
+    // Decimal integer, float, or imaginary
+    let (p_int, _, us0) = scan_digits(bytes, p, n, CLS_DIGIT)?
+    p = p_int
+    if us0 { flags = flags | NUM_FLAG_UNDERSCORE }
+
+    let is_float: bool = false
+    if p < n && bytes[p] == '.' {
+        is_float = true
+        p += 1u64
+        if p < n && bytes[p] == '_' {
+            fail ParseError.at(.InvalidNumber, "underscore directly after decimal point", p, p + 1u64)
+        }
+        if p < n && is_ascii_digit(bytes[p]) {
+            let (p_frac, _, us1) = scan_digits(bytes, p, n, CLS_DIGIT)?
+            p = p_frac
+            if us1 { flags = flags | NUM_FLAG_UNDERSCORE }
+        }
+    }
+
+    if p < n && (bytes[p] == 'e' || bytes[p] == 'E') {
+        is_float = true
+        p += 1u64
+        if p < n && (bytes[p] == '+' || bytes[p] == '-') {
+            p += 1u64
+        }
+        if p >= n || !is_ascii_digit(bytes[p]) {
+            fail ParseError.at(.InvalidNumber, "invalid float exponent", start, p)
+        }
+        let (p_exp, _, us2) = scan_digits(bytes, p, n, CLS_DIGIT)?
+        p = p_exp
+        if us2 { flags = flags | NUM_FLAG_UNDERSCORE }
+    }
+
+    if p < n && (bytes[p] == 'j' || bytes[p] == 'J') {
+        p += 1u64
+        return (Token.with_flags(.Imag, flags, start.to_u32(), p.to_u32()), p)
+    }
+
+    if is_float {
+        return (Token.with_flags(.Float, flags, start.to_u32(), p.to_u32()), p)
+    }
+
+    // Reject leading zeros on non-zero decimal integers (Python 3 rule: `007` invalid, `00` / `0_0` valid)
+    if bytes[start] == '0' && p > start + 1u64 {
+        let k: u64 = start + 1u64
+        while k < p {
+            let ch: u8 = bytes[k]
+            if ch != '0' && ch != '_' {
+                fail ParseError.at(.InvalidNumber, "leading zeros in decimal integer literals are not permitted", start, p)
+            }
+            k += 1u64
+        }
+    }
+
+    (Token.with_flags(.Int, flags, start.to_u32(), p.to_u32()), p)
+}
+
+// ---------------------------------------------------------------------------
+// Main Tokenizer Entrypoint
+// ---------------------------------------------------------------------------
+
+/// Pack `(col8, col1)` tab-consistency indentation pair into a single `u64`.
+@inline
+priv fn pack_indent(col8: u32, col1: u32) -> u64 {
+    (col8.to_u64() << 32u64) | col1.to_u64()
+}
+
+@inline
+priv fn unpack_col8(packed: u64) -> u32 {
+    (packed >> 32u64).to_u32()
+}
+
+@inline
+priv fn unpack_col1(packed: u64) -> u32 {
+    (packed & 0xFFFF_FFFFu64).to_u32()
+}
+
+/// Tokenize Python 3.12+ source text into a flat zero-copy `Vec<Token>` ending with `TokenKind.Eof`.
+pub fn tokenize(source: str) -> Vec<Token> fails { ParseError } {
+    let bytes: [u8] = source
+    let n: u64 = bytes.len
+    let tokens: Vec<Token> = Vec.with_capacity<Token>(n / 4u64 + 16u64)
+    let indent_stack: Vec<u64> = Vec.with_capacity<u64>(16u64)
+    indent_stack.push(pack_indent(0u32, 0u32))
+
+    let pos: u64 = 0u64
+    // Strip optional UTF-8 BOM
+    if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        pos = 3u64
+    }
+
+    let at_bol: bool = true
+    let paren_depth: u32 = 0u32
+
+    while pos < n {
+        // 1. Beginning-of-line indentation & blank/comment line skipping
+        if at_bol {
+            let line_start: u64 = pos
+            let col8: u32 = 0u32
+            let col1: u32 = 0u32
+            while pos < n {
+                let c: u8 = bytes[pos]
+                if c == ' ' {
+                    col8 += 1u32
+                    col1 += 1u32
+                    pos += 1u64
+                } else if c == '\t' {
+                    col8 = (col8 / 8u32 + 1u32) * 8u32
+                    col1 += 1u32
+                    pos += 1u64
+                } else if c == 0x0Cu8 {
+                    col8 = 0u32
+                    col1 = 0u32
+                    pos += 1u64
+                } else {
+                    break
+                }
+            }
+
+            if pos >= n {
+                break
+            }
+
+            let c: u8 = bytes[pos]
+            if c == '#' {
+                let nl: u64 = std.bytes.find_byte(bytes, pos + 1u64, n, '\n')
+                if nl < n {
+                    pos = nl + 1u64
+                } else {
+                    pos = n
+                }
+                continue
+            }
+            if c == '\n' {
+                pos += 1u64
+                continue
+            }
+            if c == '\r' {
+                pos += 1u64
+                if pos < n && bytes[pos] == '\n' {
+                    pos += 1u64
+                }
+                continue
+            }
+
+            // Explicit line continuation on an otherwise empty indented line
+            if c == '\\' {
+                if pos + 1u64 < n && bytes[pos + 1u64] == '\n' {
+                    pos += 2u64
+                    continue
+                }
+                if pos + 2u64 < n && bytes[pos + 1u64] == '\r' && bytes[pos + 2u64] == '\n' {
+                    pos += 3u64
+                    continue
+                }
+                if pos + 1u64 < n && bytes[pos + 1u64] == '\r' {
+                    pos += 2u64
+                    continue
+                }
+                fail ParseError.at(.LexError, "unexpected character after line continuation character", pos, pos + 1u64)
+            }
+
+            // Compare indentation against stack top (CPython dual-column TabError check)
+            let top: u64 = indent_stack[indent_stack.len() - 1u64]
+            let top8: u32 = unpack_col8(top)
+            let top1: u32 = unpack_col1(top)
+            if col8 == top8 {
+                if col1 != top1 {
+                    fail ParseError.at(.TabError, "inconsistent use of tabs and spaces in indentation", line_start, pos)
+                }
+            } else if col8 > top8 {
+                if col1 <= top1 {
+                    fail ParseError.at(.TabError, "inconsistent use of tabs and spaces in indentation", line_start, pos)
+                }
+                indent_stack.push(pack_indent(col8, col1))
+                tokens.push(Token.new(.Indent, line_start.to_u32(), pos.to_u32()))
+            } else {
+                // col8 < top8 -> dedent
+                if col1 >= top1 {
+                    fail ParseError.at(.TabError, "inconsistent use of tabs and spaces in indentation", line_start, pos)
+                }
+                while indent_stack.len() > 1u64 {
+                    let cur: u64 = indent_stack[indent_stack.len() - 1u64]
+                    let c8: u32 = unpack_col8(cur)
+                    if c8 <= col8 {
+                        break
+                    }
+                    indent_stack.truncate(indent_stack.len() - 1u64)
+                    tokens.push(Token.new(.Dedent, pos.to_u32(), pos.to_u32()))
+                }
+                let matched: u64 = indent_stack[indent_stack.len() - 1u64]
+                let m8: u32 = unpack_col8(matched)
+                let m1: u32 = unpack_col1(matched)
+                if m8 != col8 {
+                    fail ParseError.at(.IndentError, "unindent does not match any outer indentation level", line_start, pos)
+                }
+                if m1 != col1 {
+                    fail ParseError.at(.TabError, "inconsistent use of tabs and spaces in indentation", line_start, pos)
+                }
+            }
+
+            at_bol = false
+        }
+
+        // 2. Skip inline horizontal whitespace
+        while pos < n {
+            let ws: u8 = bytes[pos]
+            if (ASCII_LUT[ws.to_u64()] & CLS_WS) != 0u8 {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if pos >= n {
+            break
+        }
+
+        let b: u8 = bytes[pos]
+
+        // 3. Newlines & comments
+        if b == '\n' {
+            let s: u64 = pos
+            pos += 1u64
+            if paren_depth == 0u32 {
+                tokens.push(Token.new(.Newline, s.to_u32(), pos.to_u32()))
+                at_bol = true
+            }
+            continue
+        }
+        if b == '\r' {
+            let s: u64 = pos
+            pos += 1u64
+            if pos < n && bytes[pos] == '\n' {
+                pos += 1u64
+            }
+            if paren_depth == 0u32 {
+                tokens.push(Token.new(.Newline, s.to_u32(), pos.to_u32()))
+                at_bol = true
+            }
+            continue
+        }
+        if b == '#' {
+            let nl: u64 = std.bytes.find_byte(bytes, pos + 1u64, n, '\n')
+            if nl < n {
+                // Leave `\n` (or `\r\n`) to be processed as Newline on next iteration
+                if nl > pos && bytes[nl - 1u64] == '\r' {
+                    pos = nl - 1u64
+                } else {
+                    pos = nl
+                }
+            } else {
+                pos = n
+            }
+            continue
+        }
+
+        // 4. Explicit backslash line continuation
+        if b == '\\' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '\n' {
+                pos += 2u64
+                continue
+            }
+            if pos + 2u64 < n && bytes[pos + 1u64] == '\r' && bytes[pos + 2u64] == '\n' {
+                pos += 3u64
+                continue
+            }
+            if pos + 1u64 < n && bytes[pos + 1u64] == '\r' {
+                pos += 2u64
+                continue
+            }
+            fail ParseError.at(.LexError, "unexpected character after line continuation character", pos, pos + 1u64)
+        }
+
+        let start: u64 = pos
+        let cls: u8 = ASCII_LUT[b.to_u64()]
+
+        // 5. Fast-path ASCII identifiers, keywords, and prefixed strings
+        if (cls & CLS_ID_START) != 0u8 {
+            let pf1: u8 = string_prefix_flag_1(b)
+            if pf1 != 0u8 {
+                if pos + 1u64 < n && (bytes[pos + 1u64] == '\'' || bytes[pos + 1u64] == '"') {
+                    let (tok, next_p) = scan_string_token(bytes, n, start, pos + 1u64, pf1)?
+                    tokens.push(tok)
+                    pos = next_p
+                    continue
+                }
+                if pos + 2u64 < n && (bytes[pos + 2u64] == '\'' || bytes[pos + 2u64] == '"') {
+                    let pf2: u8 = string_prefix_flag_2(b, bytes[pos + 1u64])
+                    if pf2 != 0u8 {
+                        let (tok, next_p) = scan_string_token(bytes, n, start, pos + 2u64, pf2)?
+                        tokens.push(tok)
+                        pos = next_p
+                        continue
+                    }
+                }
+            }
+
+            pos += 1u64
+            let has_non_ascii: bool = false
+            while pos < n {
+                let c: u8 = bytes[pos]
+                let ccls: u8 = ASCII_LUT[c.to_u64()]
+                if (ccls & CLS_ID_CONT) != 0u8 {
+                    pos += 1u64
+                } else if (ccls & CLS_NON_ASCII) != 0u8 {
+                    let dec: std.text.Decoded = std.text.decode_char(source, pos)
+                    if is_unicode_id_cont(dec.c) {
+                        has_non_ascii = true
+                        pos += dec.len
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+
+            let kind: TokenKind = if has_non_ascii {
+                .Name
+            } else {
+                classify_keyword(bytes, start, pos - start)
+            }
+            tokens.push(Token.new(kind, start.to_u32(), pos.to_u32()))
+            continue
+        }
+
+        // 6. Numbers
+        if (cls & CLS_DIGIT) != 0u8 {
+            let (tok, next_p) = scan_number_token(bytes, start, n)?
+            tokens.push(tok)
+            pos = next_p
+            continue
+        }
+
+        // 7. Unprefixed strings
+        if b == '\'' || b == '"' {
+            let (tok, next_p) = scan_string_token(bytes, n, start, start, 0u8)?
+            tokens.push(tok)
+            pos = next_p
+            continue
+        }
+
+        // 8. Delimiters & Operators
+        if b == '(' {
+            paren_depth += 1u32
+            pos += 1u64
+            tokens.push(Token.new(.LParen, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == ')' {
+            if paren_depth > 0u32 { paren_depth -= 1u32 }
+            pos += 1u64
+            tokens.push(Token.new(.RParen, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '[' {
+            paren_depth += 1u32
+            pos += 1u64
+            tokens.push(Token.new(.LBracket, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == ']' {
+            if paren_depth > 0u32 { paren_depth -= 1u32 }
+            pos += 1u64
+            tokens.push(Token.new(.RBracket, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '{' {
+            paren_depth += 1u32
+            pos += 1u64
+            tokens.push(Token.new(.LBrace, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '}' {
+            if paren_depth > 0u32 { paren_depth -= 1u32 }
+            pos += 1u64
+            tokens.push(Token.new(.RBrace, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == ',' {
+            pos += 1u64
+            tokens.push(Token.new(.Comma, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == ';' {
+            pos += 1u64
+            tokens.push(Token.new(.Semi, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '~' {
+            pos += 1u64
+            tokens.push(Token.new(.Tilde, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == ':' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.ColonEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Colon, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '.' {
+            if pos + 1u64 < n && is_ascii_digit(bytes[pos + 1u64]) {
+                let (tok, next_p) = scan_number_token(bytes, start, n)?
+                tokens.push(tok)
+                pos = next_p
+            } else if pos + 2u64 < n && bytes[pos + 1u64] == '.' && bytes[pos + 2u64] == '.' {
+                pos += 3u64
+                tokens.push(Token.new(.Ellipsis, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Dot, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '=' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.EqEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Equal, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '+' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.PlusEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Plus, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '-' {
+            if pos + 1u64 < n {
+                let b1: u8 = bytes[pos + 1u64]
+                if b1 == '>' {
+                    pos += 2u64
+                    tokens.push(Token.new(.Arrow, start.to_u32(), pos.to_u32()))
+                    continue
+                }
+                if b1 == '=' {
+                    pos += 2u64
+                    tokens.push(Token.new(.MinusEqual, start.to_u32(), pos.to_u32()))
+                    continue
+                }
+            }
+            pos += 1u64
+            tokens.push(Token.new(.Minus, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '*' {
+            if pos + 1u64 < n {
+                let b1: u8 = bytes[pos + 1u64]
+                if b1 == '*' {
+                    if pos + 2u64 < n && bytes[pos + 2u64] == '=' {
+                        pos += 3u64
+                        tokens.push(Token.new(.DoubleStarEqual, start.to_u32(), pos.to_u32()))
+                    } else {
+                        pos += 2u64
+                        tokens.push(Token.new(.DoubleStar, start.to_u32(), pos.to_u32()))
+                    }
+                    continue
+                }
+                if b1 == '=' {
+                    pos += 2u64
+                    tokens.push(Token.new(.StarEqual, start.to_u32(), pos.to_u32()))
+                    continue
+                }
+            }
+            pos += 1u64
+            tokens.push(Token.new(.Star, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '/' {
+            if pos + 1u64 < n {
+                let b1: u8 = bytes[pos + 1u64]
+                if b1 == '/' {
+                    if pos + 2u64 < n && bytes[pos + 2u64] == '=' {
+                        pos += 3u64
+                        tokens.push(Token.new(.DoubleSlashEqual, start.to_u32(), pos.to_u32()))
+                    } else {
+                        pos += 2u64
+                        tokens.push(Token.new(.DoubleSlash, start.to_u32(), pos.to_u32()))
+                    }
+                    continue
+                }
+                if b1 == '=' {
+                    pos += 2u64
+                    tokens.push(Token.new(.SlashEqual, start.to_u32(), pos.to_u32()))
+                    continue
+                }
+            }
+            pos += 1u64
+            tokens.push(Token.new(.Slash, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '%' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.PercentEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Percent, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '@' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.AtEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.At, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '&' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.AmpEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Amp, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '|' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.PipeEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Pipe, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '^' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.CaretEqual, start.to_u32(), pos.to_u32()))
+            } else {
+                pos += 1u64
+                tokens.push(Token.new(.Caret, start.to_u32(), pos.to_u32()))
+            }
+            continue
+        }
+        if b == '<' {
+            if pos + 1u64 < n {
+                let b1: u8 = bytes[pos + 1u64]
+                if b1 == '<' {
+                    if pos + 2u64 < n && bytes[pos + 2u64] == '=' {
+                        pos += 3u64
+                        tokens.push(Token.new(.LShiftEqual, start.to_u32(), pos.to_u32()))
+                    } else {
+                        pos += 2u64
+                        tokens.push(Token.new(.LShift, start.to_u32(), pos.to_u32()))
+                    }
+                    continue
+                }
+                if b1 == '=' {
+                    pos += 2u64
+                    tokens.push(Token.new(.LessEqual, start.to_u32(), pos.to_u32()))
+                    continue
+                }
+            }
+            pos += 1u64
+            tokens.push(Token.new(.Less, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '>' {
+            if pos + 1u64 < n {
+                let b1: u8 = bytes[pos + 1u64]
+                if b1 == '>' {
+                    if pos + 2u64 < n && bytes[pos + 2u64] == '=' {
+                        pos += 3u64
+                        tokens.push(Token.new(.RShiftEqual, start.to_u32(), pos.to_u32()))
+                    } else {
+                        pos += 2u64
+                        tokens.push(Token.new(.RShift, start.to_u32(), pos.to_u32()))
+                    }
+                    continue
+                }
+                if b1 == '=' {
+                    pos += 2u64
+                    tokens.push(Token.new(.GreaterEqual, start.to_u32(), pos.to_u32()))
+                    continue
+                }
+            }
+            pos += 1u64
+            tokens.push(Token.new(.Greater, start.to_u32(), pos.to_u32()))
+            continue
+        }
+        if b == '!' {
+            if pos + 1u64 < n && bytes[pos + 1u64] == '=' {
+                pos += 2u64
+                tokens.push(Token.new(.NotEqual, start.to_u32(), pos.to_u32()))
+                continue
+            }
+            fail ParseError.at(.LexError, "unexpected '!' (did you mean '!=' or 'not'?)", start, pos + 1u64)
+        }
+
+        // 9. Unicode identifier start
+        if (cls & CLS_NON_ASCII) != 0u8 {
+            let dec: std.text.Decoded = std.text.decode_char(source, pos)
+            if is_unicode_id_start(dec.c) {
+                pos += dec.len
+                while pos < n {
+                    let c: u8 = bytes[pos]
+                    let ccls: u8 = ASCII_LUT[c.to_u64()]
+                    if (ccls & CLS_ID_CONT) != 0u8 {
+                        pos += 1u64
+                    } else if (ccls & CLS_NON_ASCII) != 0u8 {
+                        let d2: std.text.Decoded = std.text.decode_char(source, pos)
+                        if is_unicode_id_cont(d2.c) {
+                            pos += d2.len
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                tokens.push(Token.new(.Name, start.to_u32(), pos.to_u32()))
+                continue
+            }
+        }
+
+        fail ParseError.at(.LexError, "unexpected character in Python source", start, pos + 1u64)
+    }
+
+    // End of input: close trailing line and unwind indentation stack
+    if paren_depth > 0u32 {
+        fail ParseError.at(.UnexpectedEof, "unexpected EOF while scanning bracketed expression", n, n)
+    }
+    if !at_bol {
+        tokens.push(Token.new(.Newline, n.to_u32(), n.to_u32()))
+    }
+    while indent_stack.len() > 1u64 {
+        indent_stack.truncate(indent_stack.len() - 1u64)
+        tokens.push(Token.new(.Dedent, n.to_u32(), n.to_u32()))
+    }
+    tokens.push(Token.new(.Eof, n.to_u32(), n.to_u32()))
+    tokens
+}

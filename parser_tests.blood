@@ -1,0 +1,374 @@
+/// Comprehensive parser tests covering all 28 Python 3.12+ statements, 27 expressions,
+/// PEP 634 pattern matching, PEP 654 `except*`, PEP 695 type aliases & generics, PEP 701
+/// f-strings, byte spans, and syntax error diagnostics.
+namespace python_ast
+
+test "parse_func_def_and_async_def_full_signature" {
+    let src: str = "@dec1\n@dec2(1, k=2)\nasync def fetch[T: Base, *Ts, **P](a: int, /, b: str = 'x', *args: int, c: bool = True, **kwargs: float) -> list[T]:\n    return await run(a, b)\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 1u64
+    let st = m.stmt(m.body[0u64])
+    // Span starts at `async`, NOT at `@dec1` (matches RustPython / CPython)
+    assert st.span.start == 20u32
+    match st.kind {
+        .AsyncFunctionDef { name, args, body, decorator_list, returns, type_params } => {
+            assert name == "fetch"
+            assert decorator_list.len() == 2u64
+            assert type_params.len() == 3u64
+            assert args.posonlyargs.len() == 1u64
+            assert args.posonlyargs[0u64].def.name == "a"
+            assert args.args.len() == 1u64
+            assert args.args[0u64].def.name == "b"
+            assert args.args[0u64].default.is_some()
+            assert args.vararg.is_some()
+            assert args.kwonlyargs.len() == 1u64
+            assert args.kwonlyargs[0u64].def.name == "c"
+            assert args.kwarg.is_some()
+            assert returns.is_some()
+            assert body.len() == 1u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_class_def_and_pep695_type_alias" {
+    let src: str = "@dataclass(frozen=True)\nclass Box[T](Generic[T], metaclass=Meta):\n    value: T\n    def get(self) -> T:\n        return self.value\n\ntype Matrix[T] = list[list[T]]\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 2u64
+    match m.stmt(m.body[0u64]).kind {
+        .ClassDef { name, bases, keywords, body, decorator_list, type_params } => {
+            assert name == "Box"
+            assert decorator_list.len() == 1u64
+            assert type_params.len() == 1u64
+            assert bases.len() == 1u64
+            assert keywords.len() == 1u64
+            assert keywords[0u64].arg == .Some("metaclass")
+            assert body.len() == 2u64
+        },
+        _ => assert false,
+    }
+    match m.stmt(m.body[1u64]).kind {
+        .TypeAlias { type_params, .. } => {
+            assert type_params.len() == 1u64
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_match_case_all_patterns_and_guards" {
+    let src: str = "match cmd:\n    case None | True | False:\n        pass\n    case 0 | -1 | 1 + 2j | 'quit':\n        break\n    case [first, *rest] if len(rest) > 0:\n        x = first\n    case {'type': 'point', 'coords': (x, y), **extra}:\n        p = (x, y)\n    case mod.Point(x, y=0) as pt:\n        return pt\n    case _:\n        continue\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 1u64
+    match m.stmt(m.body[0u64]).kind {
+        .Match { cases, .. } => {
+            assert cases.len() == 6u64
+            // Case 0: MatchOr of 3 MatchSingletons
+            match m.pattern(cases[0u64].pattern).kind {
+                .MatchOr { patterns } => assert patterns.len() == 3u64,
+                _ => assert false,
+            }
+            // Case 2: MatchSequence with MatchStar + guard
+            assert cases[2u64].guard.is_some()
+            match m.pattern(cases[2u64].pattern).kind {
+                .MatchSequence { patterns } => {
+                    assert patterns.len() == 2u64
+                    assert m.pattern(patterns[1u64]).kind is .MatchStar { name: .Some("rest") }
+                },
+                _ => assert false,
+            }
+            // Case 3: MatchMapping with rest
+            match m.pattern(cases[3u64].pattern).kind {
+                .MatchMapping { keys, patterns, rest } => {
+                    assert keys.len() == 2u64
+                    assert patterns.len() == 2u64
+                    assert rest == .Some("extra")
+                },
+                _ => assert false,
+            }
+            // Case 4: MatchAs wrapping MatchClass
+            match m.pattern(cases[4u64].pattern).kind {
+                .MatchAs { pattern: .Some(inner), name: .Some("pt") } => {
+                    match m.pattern(inner).kind {
+                        .MatchClass { patterns, kwd_attrs, kwd_patterns, .. } => {
+                            assert patterns.len() == 1u64
+                            assert kwd_attrs.len() == 1u64
+                            assert kwd_attrs[0u64] == "y"
+                            assert kwd_patterns.len() == 1u64
+                        },
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            }
+            // Case 5: Wildcard `_` -> MatchAs { pattern: None, name: None }
+            assert m.pattern(cases[5u64].pattern).kind is .MatchAs { pattern: .None, name: .None }
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_soft_keywords_as_normal_identifiers" {
+    let src: str = "match = 10\ncase = 20\ntype = int\nx = type(match + case)\nmatch: int = 1\ndef f(match, case, type):\n    return match + case\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 6u64
+    assert m.stmt(m.body[0u64]).kind is .Assign { .. }
+    assert m.stmt(m.body[1u64]).kind is .Assign { .. }
+    assert m.stmt(m.body[2u64]).kind is .Assign { .. }
+    assert m.stmt(m.body[3u64]).kind is .Assign { .. }
+    assert m.stmt(m.body[4u64]).kind is .AnnAssign { simple: true, .. }
+    assert m.stmt(m.body[5u64]).kind is .FunctionDef { .. }
+}
+
+test "parse_try_except_star_else_finally" {
+    let src: str = "try:\n    work()\nexcept ValueError as e:\n    handle(e)\nexcept (KeyError, TypeError):\n    pass\nelse:\n    ok()\nfinally:\n    cleanup()\n\ntry:\n    run_group()\nexcept* ValueError as eg:\n    log(eg)\nexcept* OSError:\n    pass\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 2u64
+    match m.stmt(m.body[0u64]).kind {
+        .Try { body, handlers, orelse, finalbody } => {
+            assert body.len() == 1u64
+            assert handlers.len() == 2u64
+            assert handlers[0u64].name == .Some("e")
+            assert handlers[1u64].name.is_none()
+            assert orelse.len() == 1u64
+            assert finalbody.len() == 1u64
+        },
+        _ => assert false,
+    }
+    match m.stmt(m.body[1u64]).kind {
+        .TryStar { handlers, .. } => {
+            assert handlers.len() == 2u64
+            assert handlers[0u64].name == .Some("eg")
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_with_async_with_and_parenthesized_items" {
+    let src: str = "with open('a') as f, lock:\n    read(f)\n\nasync with (\n    acquire(1) as a,\n    acquire(2) as b,\n):\n    await use(a, b)\n\nwith (ctx1 or ctx2).enter() as c:\n    pass\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 3u64
+    match m.stmt(m.body[0u64]).kind {
+        .With { items, .. } => assert items.len() == 2u64,
+        _ => assert false,
+    }
+    match m.stmt(m.body[1u64]).kind {
+        .AsyncWith { items, .. } => assert items.len() == 2u64,
+        _ => assert false,
+    }
+    match m.stmt(m.body[2u64]).kind {
+        .With { items, .. } => {
+            assert items.len() == 1u64
+            assert items[0u64].optional_vars.is_some()
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_control_flow_imports_and_small_stmts" {
+    let src: str = "import os, sys as s, urllib.parse as up\nfrom ...pkg.mod import a, b as c\nfrom . import *\nfrom typing import (\n    Any,\n    Dict as D,\n)\nglobal g1, g2\nnonlocal n1\nassert x > 0, 'positive'\nraise ValueError('bad') from err\ndel a, b[0], c.d\na = b = 1; a += 2; a **= 3; a //= 4; a @= m\nfor i, *rest in items:\n    if i == 0:\n        continue\n    elif i < 0:\n        break\n    else:\n        pass\nelse:\n    done()\nwhile (n := next_item()) is not None:\n    async for chunk in stream(n):\n        yield chunk\n        yield from sub(chunk)\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 16u64
+    match m.stmt(m.body[1u64]).kind {
+        .ImportFrom { module, names, level } => {
+            assert level == 3u32
+            assert module == .Some("pkg.mod")
+            assert names.len() == 2u64
+        },
+        _ => assert false,
+    }
+    match m.stmt(m.body[2u64]).kind {
+        .ImportFrom { module, names, level } => {
+            assert level == 1u32
+            assert module.is_none()
+            assert names[0u64].name == "*"
+        },
+        _ => assert false,
+    }
+    assert m.stmt(m.body[9u64]).kind is .Assign { .. }
+    assert m.stmt(m.body[10u64]).kind is .AugAssign { op: .Add, .. }
+    assert m.stmt(m.body[11u64]).kind is .AugAssign { op: .Pow, .. }
+    assert m.stmt(m.body[12u64]).kind is .AugAssign { op: .FloorDiv, .. }
+    assert m.stmt(m.body[13u64]).kind is .AugAssign { op: .MatMult, .. }
+}
+
+test "parse_expressions_precedence_and_comprehensions" {
+    // Power is right-associative and binds tighter than unary minus: -2 ** 3 ** 2 == -(2 ** (3 ** 2))
+    let (m1, e1) = parse_expr("-2 ** 3 ** 2")?
+    match m1.expr(e1).kind {
+        .UnaryOp { op: .USub, operand } => {
+            match m1.expr(operand).kind {
+                .BinOp { op: .Pow, right, .. } => {
+                    assert m1.expr(right).kind is .BinOp { op: .Pow, .. }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Chained comparisons and flattened BoolOp
+    let (m2, e2) = parse_expr("a and b and 0 <= x < 10 and y not in s and z is not None")?
+    match m2.expr(e2).kind {
+        .BoolOp { op: .And, values } => {
+            assert values.len() == 5u64
+            match m2.expr(values[2u64]).kind {
+                .Compare { ops, comparators, .. } => {
+                    assert ops == [.LtE, .Lt]
+                    assert comparators.len() == 2u64
+                },
+                _ => assert false,
+            }
+            match m2.expr(values[3u64]).kind {
+                .Compare { ops, .. } => assert ops == [.NotIn],
+                _ => assert false,
+            }
+            match m2.expr(values[4u64]).kind {
+                .Compare { ops, .. } => assert ops == [.IsNot],
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // ListComp, SetComp, DictComp, GeneratorExp, Lambda, IfExp, Slice
+    let src: str = "lc = [x * 2 for row in grid for x in row if x > 0]\nsc = {x async for x in aiter if x}\ndc = {k: v for k, v in pairs}\nge = sum(x * x for x in xs)\nfn = lambda a, /, b=1, *args, c=2, **kw: a if b else c\nsl = arr[1:10:2] + arr[::-1] + arr[0, 1:3]\n"
+    let m3: Module = parse_module(src)?
+    assert m3.body.len() == 6u64
+}
+
+test "parse_fstrings_pep701_and_escapes_and_bigint" {
+    let src: str = "s1 = f'hello {name!r:>10} {{lit}} {val:{w}.{p}f}'\ns2 = f\"nested {d[\"key\"]} {f'{x + 1}'}\"\ns3 = f'{count=}'\ns4 = 'a' 'b' f'{c}' 'd'\nb1 = b'\\x41\\102\\n'\nu1 = '\\u03b1\\U0001f600'\nbig = 1234567890123456789012345678901234567890\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 7u64
+
+    // Check s1 JoinedStr parts
+    match m.stmt(m.body[0u64]).kind {
+        .Assign { value, .. } => {
+            match m.expr(value).kind {
+                .JoinedStr { values } => {
+                    assert values.len() == 4u64
+                    assert m.expr(values[0u64]).kind is .Constant { value: .Str("hello "), .. }
+                    match m.expr(values[1u64]).kind {
+                        .FormattedValue { conversion, format_spec, .. } => {
+                            assert conversion == .Repr
+                            assert format_spec.is_some()
+                        },
+                        _ => assert false,
+                    }
+                    assert m.expr(values[2u64]).kind is .Constant { value: .Str(" {lit} "), .. }
+                    assert m.expr(values[3u64]).kind is .FormattedValue { .. }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Check s3 debug f'{count=}' -> Constant("count=") + FormattedValue(Name("count"), Repr, None)
+    match m.stmt(m.body[2u64]).kind {
+        .Assign { value, .. } => {
+            match m.expr(value).kind {
+                .JoinedStr { values } => {
+                    assert values.len() == 2u64
+                    assert m.expr(values[0u64]).kind is .Constant { value: .Str("count="), .. }
+                    assert m.expr(values[1u64]).kind is .FormattedValue { conversion: .Repr, .. }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Check s4 implicit string + f-string concat deduplicates 'a'+'b' -> 'ab'
+    match m.stmt(m.body[3u64]).kind {
+        .Assign { value, .. } => {
+            match m.expr(value).kind {
+                .JoinedStr { values } => {
+                    assert values.len() == 3u64
+                    assert m.expr(values[0u64]).kind is .Constant { value: .Str("ab"), .. }
+                    assert m.expr(values[2u64]).kind is .Constant { value: .Str("d"), .. }
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Check bytes literal b'\x41\102\n' == [65, 66, 10]
+    match m.stmt(m.body[4u64]).kind {
+        .Assign { value, .. } => {
+            match m.expr(value).kind {
+                .Constant { value: .Bytes(bs), .. } => {
+                    assert bs == [65u8, 66u8, 10u8]
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    // Check BigInt fallback for > 64-bit integer
+    match m.stmt(m.body[6u64]).kind {
+        .Assign { value, .. } => {
+            assert m.expr(value).kind is .Constant { value: .BigInt("1234567890123456789012345678901234567890"), .. }
+        },
+        _ => assert false,
+    }
+}
+
+test "parse_syntax_errors_and_max_depth" {
+    let bad_cases: Vec<str> = [
+        "1 = 2\n",
+        "del *x\n",
+        "try:\n    pass\nexcept ValueError:\n    pass\nexcept* TypeError:\n    pass\n",
+        "try:\n    pass\nexcept*:\n    pass\n",
+        "try:\n    pass\n",
+        "match x:\n    case 1 as _:\n        pass\n",
+        "def f(a=1, b):\n    pass\n",
+        "f(a=1, 2)\n",
+        "x = b'a' 'b'\n",
+        "def f(*):\n    pass\n",
+        "x = (*a)\n",
+        "if x:\n",
+    ]
+    for src in bad_cases {
+        let res: Result<Module, ParseError> = try parse_module(src)
+        assert res.is_err()
+    }
+
+    // Invalid UTF-8 rejected by parse_bytes
+    let bad_utf8: Result<Module, ParseError> = try parse_bytes([0xFFu8, 0xFEu8])
+    assert bad_utf8.is_err()
+
+    // Recursion depth limit protection
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..140u64 { deep.push_byte('(') }
+    deep.push_byte('1')
+    for _ in 0u64..140u64 { deep.push_byte(')') }
+    let deep_src: str = deep.into_str_lossy()
+    let r_deep: Result<Module, ParseError> = try parse_module(deep_src)
+    match r_deep {
+        .Err(e) => assert e.kind == .MaxDepthExceeded,
+        .Ok(_) => assert false,
+    }
+}
+
+test "parse_exact_byte_spans_parity" {
+    let src: str = "x = (1 + 2)\nreturn (x)\nif a:\n    pass\nelif b:\n    pass\nelse:\n    pass\n"
+    let m: Module = parse_module(src)?
+    assert m.body.len() == 3u64
+    // `x = (1 + 2)` spans bytes [0, 11)
+    assert m.stmt(m.body[0u64]).span == Span.new(0u32, 11u32)
+    // `return (x)` spans bytes [12, 22)
+    assert m.stmt(m.body[1u64]).span == Span.new(12u32, 22u32)
+    // `if a: ... else: pass` spans bytes [23, 69) (trailing '\n' is at byte 69)
+    assert m.stmt(m.body[2u64]).span == Span.new(23u32, 69u32)
+    match m.stmt(m.body[2u64]).kind {
+        .If { orelse, .. } => {
+            assert orelse.len() == 1u64
+            // `elif b: ... else: pass` spans bytes [38, 69)
+            assert m.stmt(orelse[0u64]).span == Span.new(38u32, 69u32)
+        },
+        _ => assert false,
+    }
+}

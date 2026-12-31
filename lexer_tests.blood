@@ -1,0 +1,206 @@
+/// Unit tests for the Python 3.12+ zero-copy lexer (`lexer.blood`, `token.blood`).
+namespace python_ast
+
+priv fn token_kinds(src: str) -> Vec<TokenKind> fails { ParseError } {
+    let toks: Vec<Token> = tokenize(src)?
+    let out: Vec<TokenKind> = Vec.with_capacity<TokenKind>(toks.len())
+    for t in toks {
+        out.push(t.kind)
+    }
+    out
+}
+
+test "lex_indent_dedent_nested_and_eof" {
+    let src: str = "def f():\n    if x:\n        return 1\n    return 2\n"
+    let kinds: Vec<TokenKind> = token_kinds(src)?
+    let want: Vec<TokenKind> = [
+        .KwDef, .Name, .LParen, .RParen, .Colon, .Newline,
+        .Indent,
+        .KwIf, .Name, .Colon, .Newline,
+        .Indent,
+        .KwReturn, .Int, .Newline,
+        .Dedent,
+        .KwReturn, .Int, .Newline,
+        .Dedent,
+        .Eof,
+    ]
+    assert kinds == want
+
+    // No trailing newline at EOF still emits Newline + multiple Dedents + Eof
+    let src2: str = "if a:\n    if b:\n        pass"
+    let kinds2: Vec<TokenKind> = token_kinds(src2)?
+    assert kinds2[kinds2.len() - 4u64] == .Newline
+    assert kinds2[kinds2.len() - 3u64] == .Dedent
+    assert kinds2[kinds2.len() - 2u64] == .Dedent
+    assert kinds2[kinds2.len() - 1u64] == .Eof
+}
+
+test "lex_blank_and_comment_lines_do_not_change_indent" {
+    let src: str = "# header comment\n\ndef f():\n    # indented comment\n  # odd comment\n\n    x = 1  # trailing\n    return x\n"
+    let kinds: Vec<TokenKind> = token_kinds(src)?
+    let want: Vec<TokenKind> = [
+        .KwDef, .Name, .LParen, .RParen, .Colon, .Newline,
+        .Indent,
+        .Name, .Equal, .Int, .Newline,
+        .KwReturn, .Name, .Newline,
+        .Dedent,
+        .Eof,
+    ]
+    assert kinds == want
+}
+
+test "lex_indent_and_tab_errors" {
+    // Unindent mismatch
+    let res1: Result<Vec<Token>, ParseError> = try tokenize("if x:\n    a = 1\n  b = 2\n")
+    match res1 {
+        .Err(e) => assert e.kind == .IndentError,
+        .Ok(_) => assert false,
+    }
+
+    // Tab/space inconsistency: 8 spaces vs 1 tab (col8 equal, col1 differs!)
+    let res2: Result<Vec<Token>, ParseError> = try tokenize("if x:\n        a = 1\n\tb = 2\n")
+    match res2 {
+        .Err(e) => assert e.kind == .TabError,
+        .Ok(_) => assert false,
+    }
+
+    // Consistent tabs are allowed
+    let ok_tabs: Vec<Token> = tokenize("if x:\n\ta = 1\n\tb = 2\n")?
+    assert ok_tabs.len() > 5u64
+}
+
+test "lex_implicit_and_explicit_line_joining" {
+    // Implicit inside (), [], {} ignores newlines and indentation
+    let src: str = "x = (\n    1 +\n  2\n) + [\n3,\n    4\n] + {\n'a': 5\n}\n"
+    let kinds: Vec<TokenKind> = token_kinds(src)?
+    let indent_count: u64 = 0u64
+    let nl_count: u64 = 0u64
+    for k in kinds {
+        if k == .Indent || k == .Dedent { indent_count += 1u64 }
+        if k == .Newline { nl_count += 1u64 }
+    }
+    assert indent_count == 0u64
+    assert nl_count == 1u64
+
+    // Explicit backslash continuation (LF and CRLF)
+    let cont_src: str = "a = 1 + \\\n    2 + \\\r\n    3\n"
+    let kinds2: Vec<TokenKind> = token_kinds(cont_src)?
+    let want2: Vec<TokenKind> = [.Name, .Equal, .Int, .Plus, .Int, .Plus, .Int, .Newline, .Eof]
+    assert kinds2 == want2
+
+    // Invalid char after backslash
+    let bad: Result<Vec<Token>, ParseError> = try tokenize("a = 1 \\ x\n")
+    assert bad.is_err()
+}
+
+test "lex_all_35_keywords_and_soft_keywords" {
+    let src: str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield match case type _\n"
+    let toks: Vec<Token> = tokenize(src)?
+    // 35 hard keywords + 4 soft keywords + Newline + Eof = 41 tokens
+    assert toks.len() == 41u64
+    for i in 0u64..35u64 {
+        assert toks[i].kind.is_keyword()
+    }
+    for i in 35u64..39u64 {
+        assert toks[i].kind == .Name
+        assert toks[i].is_soft_keyword(src)
+    }
+}
+
+test "lex_all_operators_and_aug_assign" {
+    let src: str = "+ - * ** / // % @ << >> & | ^ ~ := < > <= >= == != -> ... += -= *= **= /= //= %= @= &= |= ^= <<= >>=\n"
+    let kinds: Vec<TokenKind> = token_kinds(src)?
+    let want: Vec<TokenKind> = [
+        .Plus, .Minus, .Star, .DoubleStar, .Slash, .DoubleSlash, .Percent, .At,
+        .LShift, .RShift, .Amp, .Pipe, .Caret, .Tilde, .ColonEqual,
+        .Less, .Greater, .LessEqual, .GreaterEqual, .EqEqual, .NotEqual, .Arrow, .Ellipsis,
+        .PlusEqual, .MinusEqual, .StarEqual, .DoubleStarEqual, .SlashEqual, .DoubleSlashEqual,
+        .PercentEqual, .AtEqual, .AmpEqual, .PipeEqual, .CaretEqual, .LShiftEqual, .RShiftEqual,
+        .Newline, .Eof,
+    ]
+    assert kinds == want
+    for i in 23u64..36u64 {
+        assert kinds[i].is_aug_assign()
+    }
+}
+
+test "lex_numbers_and_errors" {
+    let src: str = "0 0_0 42 1_000_000 0xff_01 0O7_55 0b1010_0101 3.14 .5 1. 1e10 2.5e-3 1_0.2_5E+2 1j 2.5J .5j\n"
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks[0u64].kind == .Int
+    assert toks[1u64].kind == .Int
+    assert toks[2u64].kind == .Int
+    assert toks[3u64].kind == .Int
+    assert toks[4u64].kind == .Int
+    assert toks[5u64].kind == .Int
+    assert toks[6u64].kind == .Int
+    assert toks[7u64].kind == .Float
+    assert toks[8u64].kind == .Float
+    assert toks[9u64].kind == .Float
+    assert toks[10u64].kind == .Float
+    assert toks[11u64].kind == .Float
+    assert toks[12u64].kind == .Float
+    assert toks[13u64].kind == .Imag
+    assert toks[14u64].kind == .Imag
+    assert toks[15u64].kind == .Imag
+
+    assert decode_int_token(src, toks[3u64])? == .Int(1000000i64)
+    assert decode_int_token(src, toks[4u64])? == .Int(0xFF01i64)
+    assert decode_int_token(src, toks[5u64])? == .Int(493i64)
+    assert decode_int_token(src, toks[6u64])? == .Int(165i64)
+    assert decode_float_token(src, toks[8u64])? == 0.5
+    assert decode_imag_token(src, toks[14u64])? == 2.5
+
+    // Leading zeros rejected
+    let r_lead: Result<Vec<Token>, ParseError> = try tokenize("007\n")
+    assert r_lead.is_err()
+    // Double underscore rejected
+    let r_dbl: Result<Vec<Token>, ParseError> = try tokenize("1__0\n")
+    assert r_dbl.is_err()
+    // Trailing underscore rejected
+    let r_trail: Result<Vec<Token>, ParseError> = try tokenize("10_\n")
+    assert r_trail.is_err()
+    // Missing hex digits
+    let r_hex: Result<Vec<Token>, ParseError> = try tokenize("0x\n")
+    assert r_hex.is_err()
+}
+
+test "lex_strings_prefixes_triple_and_pep701_fstrings" {
+    let src: str = "'a' \"b\" '''multi\nline''' \"\"\"doc\"\"\" r'raw\\n' b'bytes' rb\"rawb\" u'uni' f\"hi {d[\"k\"]} {f'{x}'}\" FR'rawf {y}'\n"
+    let toks: Vec<Token> = tokenize(src)?
+    // 10 strings + Newline + Eof = 12
+    assert toks.len() == 12u64
+    for i in 0u64..10u64 {
+        assert toks[i].kind == .String
+    }
+    assert (toks[2u64].flags & STR_FLAG_TRIPLE) != 0u8
+    assert (toks[4u64].flags & STR_FLAG_RAW) != 0u8
+    assert (toks[5u64].flags & STR_FLAG_BYTES) != 0u8
+    assert (toks[6u64].flags & (STR_FLAG_RAW | STR_FLAG_BYTES)) == (STR_FLAG_RAW | STR_FLAG_BYTES)
+    assert (toks[7u64].flags & STR_FLAG_UNICODE) != 0u8
+    assert (toks[8u64].flags & STR_FLAG_FSTRING) != 0u8
+    assert (toks[9u64].flags & (STR_FLAG_FSTRING | STR_FLAG_RAW)) == (STR_FLAG_FSTRING | STR_FLAG_RAW)
+
+    // Unterminated string errors
+    let r1: Result<Vec<Token>, ParseError> = try tokenize("'unterminated\n")
+    assert r1.is_err()
+    let r2: Result<Vec<Token>, ParseError> = try tokenize("\"\"\"unterminated")
+    assert r2.is_err()
+    // Single right brace in f-string
+    let r3: Result<Vec<Token>, ParseError> = try tokenize("f'bad } brace'\n")
+    assert r3.is_err()
+}
+
+test "lex_utf8_bom_and_unicode_identifiers" {
+    let bom_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_buf.push_byte(0xEFu8)
+    bom_buf.push_byte(0xBBu8)
+    bom_buf.push_byte(0xBFu8)
+    bom_buf.push_str("α = café + 1\n")
+    let src: str = bom_buf.into_str_lossy()
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks[0u64].kind == .Name
+    assert toks[0u64].slice(src) == "α"
+    assert toks[2u64].kind == .Name
+    assert toks[2u64].slice(src) == "café"
+}

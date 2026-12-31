@@ -1,0 +1,826 @@
+/// Python 3.12+ numeric literal decoding, string/bytes unescaping, adjacent literal
+/// concatenation, and PEP 701 f-string parsing into `JoinedStr` / `FormattedValue`.
+namespace python_ast
+
+// ---------------------------------------------------------------------------
+// Numeric Literal Decoding (Fast i64 Path + Arbitrary-Precision BigInt Fallback)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn hex_digit_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u64()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_u64() + 10u64
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_u64() + 10u64
+    } else {
+        255u64
+    }
+}
+
+/// Decode an integer token into `Constant.Int(i64)` (fast path) or `Constant.BigInt(str)` if > `i64.MAX`.
+pub fn decode_int_token(source: str, tok: Token) -> Constant fails { ParseError } {
+    let bytes: [u8] = source
+    let start: u64 = tok.start.to_u64()
+    let end: u64 = tok.end.to_u64()
+    let base_code: u8 = tok.flags & NUM_BASE_MASK
+    let base: u64 = if base_code == NUM_BASE_HEX {
+        16u64
+    } else if base_code == NUM_BASE_OCT {
+        8u64
+    } else if base_code == NUM_BASE_BIN {
+        2u64
+    } else {
+        10u64
+    }
+    let p: u64 = if base_code == NUM_BASE_DEC { start } else { start + 2u64 }
+
+    let acc: u64 = 0u64
+    let overflowed: bool = false
+    let max_i64: u64 = 9223372036854775807u64
+    let limit: u64 = max_i64 / base
+
+    while p < end {
+        let c: u8 = bytes[p]
+        p += 1u64
+        if c == '_' {
+            continue
+        }
+        let d: u64 = hex_digit_val(c)
+        if d >= base {
+            fail ParseError.new(.InvalidNumber, "invalid digit in integer literal", tok.span())
+        }
+        if acc > limit {
+            overflowed = true
+            break
+        }
+        let next: u64 = acc * base
+        if d > max_i64 - next {
+            overflowed = true
+            break
+        }
+        acc = next + d
+    }
+
+    if !overflowed {
+        return .Int(acc.to_i64())
+    }
+
+    // Preserve normalized literal text without underscores for arbitrary-precision integers
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let q: u64 = start
+    while q < end {
+        let c: u8 = bytes[q]
+        if c != '_' {
+            out.push_byte(c)
+        }
+        q += 1u64
+    }
+    let s: str = out.into_str_lossy()
+    .BigInt(s)
+}
+
+/// Decode a float token into `f64` (zero-copy when no underscores are present).
+pub fn decode_float_token(source: str, tok: Token) -> f64 fails { ParseError } {
+    let bytes: [u8] = source
+    let start: u64 = tok.start.to_u64()
+    let end: u64 = tok.end.to_u64()
+    if (tok.flags & NUM_FLAG_UNDERSCORE) == 0u8 {
+        let v: f64 = std.num.parse_f64_bytes(bytes[start..end]) catch {
+            _ => fail ParseError.new(.InvalidNumber, "invalid float literal", tok.span()),
+        }
+        return v
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let p: u64 = start
+    while p < end {
+        let c: u8 = bytes[p]
+        if c != '_' {
+            buf.push_byte(c)
+        }
+        p += 1u64
+    }
+    let v: f64 = std.num.parse_f64_bytes(buf.view_of()) catch {
+        _ => fail ParseError.new(.InvalidNumber, "invalid float literal", tok.span()),
+    }
+    v
+}
+
+/// Decode an imaginary token (`...j` / `...J`) into imaginary `f64`.
+pub fn decode_imag_token(source: str, tok: Token) -> f64 fails { ParseError } {
+    let bytes: [u8] = source
+    let start: u64 = tok.start.to_u64()
+    let end: u64 = tok.end.to_u64()
+    if end <= start + 1u64 {
+        fail ParseError.new(.InvalidNumber, "invalid imaginary literal", tok.span())
+    }
+    let num_end: u64 = end - 1u64
+    if (tok.flags & NUM_FLAG_UNDERSCORE) == 0u8 {
+        let v: f64 = std.num.parse_f64_bytes(bytes[start..num_end]) catch {
+            _ => fail ParseError.new(.InvalidNumber, "invalid imaginary literal", tok.span()),
+        }
+        return v
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(num_end - start)
+    let p: u64 = start
+    while p < num_end {
+        let c: u8 = bytes[p]
+        if c != '_' {
+            buf.push_byte(c)
+        }
+        p += 1u64
+    }
+    let v: f64 = std.num.parse_f64_bytes(buf.view_of()) catch {
+        _ => fail ParseError.new(.InvalidNumber, "invalid imaginary literal", tok.span()),
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// String / Bytes Literal Bounds & Unescaping
+// ---------------------------------------------------------------------------
+
+/// Return the inner byte range `(content_start, content_end)` stripping prefix and quotes.
+@inline
+priv fn string_inner_bounds(bytes: [u8], tok: Token) -> (u64, u64) {
+    let s: u64 = tok.start.to_u64()
+    let e: u64 = tok.end.to_u64()
+    let q: u8 = if (tok.flags & STR_FLAG_SINGLE_QUOTE) != 0u8 { '\'' } else { '"' }
+    let p: u64 = s
+    while p < e && bytes[p] != q {
+        p += 1u64
+    }
+    let qlen: u64 = if (tok.flags & STR_FLAG_TRIPLE) != 0u8 { 3u64 } else { 1u64 }
+    let inner_start: u64 = p + qlen
+    let inner_end: u64 = if e >= inner_start + qlen { e - qlen } else { inner_start }
+    (inner_start, inner_end)
+}
+
+/// Parse `count` hex digits at `bytes[p..]` into a Unicode scalar or byte value.
+priv fn parse_hex_escape(bytes: [u8], p: u64, end: u64, count: u64, err_span: Span) -> u32 fails { ParseError } {
+    if p + count > end {
+        fail ParseError.new(.InvalidEscape, "truncated hex/unicode escape sequence", err_span)
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..count {
+        let d: u64 = hex_digit_val(bytes[p + i])
+        if d >= 16u64 {
+            fail ParseError.new(.InvalidEscape, "invalid hex digit in escape sequence", err_span)
+        }
+        acc = (acc << 4u32) | d.to_u32()
+    }
+    acc
+}
+
+/// Append a decoded escape sequence starting at the byte AFTER `\` into `out` (UTF-8 string).
+priv fn decode_str_escape(
+    bytes: [u8],
+    after_bs: u64,
+    end: u64,
+    mut out: std.bytes.Bytes,
+    err_span: Span,
+) -> u64 fails { ParseError } {
+    if after_bs >= end {
+        fail ParseError.new(.InvalidEscape, "trailing backslash in string literal", err_span)
+    }
+    let c: u8 = bytes[after_bs]
+    if c == '\n' {
+        return after_bs + 1u64
+    }
+    if c == '\r' {
+        if after_bs + 1u64 < end && bytes[after_bs + 1u64] == '\n' {
+            return after_bs + 2u64
+        }
+        return after_bs + 1u64
+    }
+    if c == '\\' { out.push_byte('\\'); return after_bs + 1u64 }
+    if c == '\'' { out.push_byte('\''); return after_bs + 1u64 }
+    if c == '"' { out.push_byte('"'); return after_bs + 1u64 }
+    if c == 'a' { out.push_byte(0x07u8); return after_bs + 1u64 }
+    if c == 'b' { out.push_byte(0x08u8); return after_bs + 1u64 }
+    if c == 'f' { out.push_byte(0x0Cu8); return after_bs + 1u64 }
+    if c == 'n' { out.push_byte('\n'); return after_bs + 1u64 }
+    if c == 'r' { out.push_byte('\r'); return after_bs + 1u64 }
+    if c == 't' { out.push_byte('\t'); return after_bs + 1u64 }
+    if c == 'v' { out.push_byte(0x0Bu8); return after_bs + 1u64 }
+    if c >= '0' && c <= '7' {
+        let val: u32 = (c - '0').to_u32()
+        let p: u64 = after_bs + 1u64
+        if p < end && bytes[p] >= '0' && bytes[p] <= '7' {
+            val = val * 8u32 + (bytes[p] - '0').to_u32()
+            p += 1u64
+            if p < end && bytes[p] >= '0' && bytes[p] <= '7' {
+                val = val * 8u32 + (bytes[p] - '0').to_u32()
+                p += 1u64
+            }
+        }
+        let _ = out.push_scalar(val)
+        return p
+    }
+    if c == 'x' {
+        let cp: u32 = parse_hex_escape(bytes, after_bs + 1u64, end, 2u64, err_span)?
+        let _ = out.push_scalar(cp)
+        return after_bs + 3u64
+    }
+    if c == 'u' {
+        let cp: u32 = parse_hex_escape(bytes, after_bs + 1u64, end, 4u64, err_span)?
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            let _ = out.push_scalar(0xFFFDu32)
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+        return after_bs + 5u64
+    }
+    if c == 'U' {
+        let cp: u32 = parse_hex_escape(bytes, after_bs + 1u64, end, 8u64, err_span)?
+        if cp > 0x10FFFFu32 {
+            fail ParseError.new(.InvalidEscape, "unicode escape out of range", err_span)
+        }
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            let _ = out.push_scalar(0xFFFDu32)
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+        return after_bs + 9u64
+    }
+    // Python keeps unrecognized escape sequences literally as `\<char>`
+    out.push_byte('\\')
+    out.push_byte(c)
+    after_bs + 1u64
+}
+
+/// Unescape a byte slice `bytes[start..end]` as a normal (non-raw) string into `out`.
+priv fn unescape_str_into(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    is_raw: bool,
+    mut out: std.bytes.Bytes,
+    err_span: Span,
+) fails { ParseError } {
+    if is_raw {
+        // Normalize `\r\n` and `\r` to `\n` in Python string literals
+        let p: u64 = start
+        while p < end {
+            let hit: u64 = std.bytes.find_byte(bytes, p, end, '\r')
+            if hit > p {
+                out.push_bytes(bytes[p..hit])
+            }
+            if hit >= end {
+                break
+            }
+            out.push_byte('\n')
+            if hit + 1u64 < end && bytes[hit + 1u64] == '\n' {
+                p = hit + 2u64
+            } else {
+                p = hit + 1u64
+            }
+        }
+        return
+    }
+    let p: u64 = start
+    while p < end {
+        let hit: u64 = std.bytes.find_byte2(bytes, p, end, '\\', '\r')
+        if hit > p {
+            out.push_bytes(bytes[p..hit])
+        }
+        if hit >= end {
+            break
+        }
+        if bytes[hit] == '\r' {
+            out.push_byte('\n')
+            if hit + 1u64 < end && bytes[hit + 1u64] == '\n' {
+                p = hit + 2u64
+            } else {
+                p = hit + 1u64
+            }
+        } else {
+            p = decode_str_escape(bytes, hit + 1u64, end, mut out, err_span)?
+        }
+    }
+}
+
+/// Decode a single bytes literal token into `out` (enforcing ASCII-only literal bytes).
+priv fn decode_bytes_into(
+    bytes: [u8],
+    tok: Token,
+    mut out: std.bytes.Bytes,
+) fails { ParseError } {
+    let (start, end) = string_inner_bounds(bytes, tok)
+    let is_raw: bool = (tok.flags & STR_FLAG_RAW) != 0u8
+    let err_span: Span = tok.span()
+    let p: u64 = start
+    while p < end {
+        let c: u8 = bytes[p]
+        if c >= 128u8 {
+            fail ParseError.new(.LexError, "bytes can only contain ASCII literal characters", err_span)
+        }
+        if c == '\r' {
+            out.push_byte('\n')
+            if p + 1u64 < end && bytes[p + 1u64] == '\n' {
+                p += 2u64
+            } else {
+                p += 1u64
+            }
+            continue
+        }
+        if c == '\\' && !is_raw {
+            let after: u64 = p + 1u64
+            if after >= end {
+                fail ParseError.new(.InvalidEscape, "trailing backslash in bytes literal", err_span)
+            }
+            let e: u8 = bytes[after]
+            if e >= 128u8 {
+                fail ParseError.new(.LexError, "bytes can only contain ASCII literal characters", err_span)
+            }
+            if e == '\n' { p = after + 1u64; continue }
+            if e == '\r' {
+                p = if after + 1u64 < end && bytes[after + 1u64] == '\n' { after + 2u64 } else { after + 1u64 }
+                continue
+            }
+            if e == '\\' { out.push_byte('\\'); p = after + 1u64; continue }
+            if e == '\'' { out.push_byte('\''); p = after + 1u64; continue }
+            if e == '"' { out.push_byte('"'); p = after + 1u64; continue }
+            if e == 'a' { out.push_byte(0x07u8); p = after + 1u64; continue }
+            if e == 'b' { out.push_byte(0x08u8); p = after + 1u64; continue }
+            if e == 'f' { out.push_byte(0x0Cu8); p = after + 1u64; continue }
+            if e == 'n' { out.push_byte('\n'); p = after + 1u64; continue }
+            if e == 'r' { out.push_byte('\r'); p = after + 1u64; continue }
+            if e == 't' { out.push_byte('\t'); p = after + 1u64; continue }
+            if e == 'v' { out.push_byte(0x0Bu8); p = after + 1u64; continue }
+            if e >= '0' && e <= '7' {
+                let val: u32 = (e - '0').to_u32()
+                let q: u64 = after + 1u64
+                if q < end && bytes[q] >= '0' && bytes[q] <= '7' {
+                    val = val * 8u32 + (bytes[q] - '0').to_u32()
+                    q += 1u64
+                    if q < end && bytes[q] >= '0' && bytes[q] <= '7' {
+                        val = val * 8u32 + (bytes[q] - '0').to_u32()
+                        q += 1u64
+                    }
+                }
+                out.push_byte((val & 0xFFu32).to_u8())
+                p = q
+                continue
+            }
+            if e == 'x' {
+                let val: u32 = parse_hex_escape(bytes, after + 1u64, end, 2u64, err_span)?
+                out.push_byte(val.to_u8())
+                p = after + 3u64
+                continue
+            }
+            out.push_byte('\\')
+            out.push_byte(e)
+            p = after + 1u64
+            continue
+        }
+        out.push_byte(c)
+        p += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F-String Interior Parser (Python 3.11 + PEP 701 3.12)
+// ---------------------------------------------------------------------------
+
+/// Parse a format spec slice `content[spec_start..spec_end]` into a `JoinedStr` expression node.
+priv fn parse_fstring_spec(
+    mut p: Parser,
+    content: str,
+    spec_start: u64,
+    spec_end: u64,
+    is_raw: bool,
+    outer_span: Span,
+    fdepth: u32,
+) -> ExprId fails { ParseError } {
+    let parts: Vec<ExprId> = Vec.new()
+    parse_fstring_content_into(mut p, content, spec_start, spec_end, is_raw, outer_span, fdepth + 1u32, mut parts)?
+    p_push_expr(mut p, .JoinedStr { values: move parts }, outer_span)
+}
+
+/// Find the end of an f-string `{...}` expression field, separating optional `=`, `!conv`, and `:spec`.
+priv fn parse_fstring_field(
+    mut p: Parser,
+    content: str,
+    field_start: u64,
+    limit: u64,
+    is_raw: bool,
+    outer_span: Span,
+    fdepth: u32,
+    mut out_parts: Vec<ExprId>,
+) -> u64 fails { ParseError } {
+    if fdepth >= 4u32 {
+        fail ParseError.new(.FStringError, "f-string expression nested too deeply", outer_span)
+    }
+
+    let bytes: [u8] = content
+    let i: u64 = field_start
+    let paren: u32 = 0u32
+    let expr_end: u64 = limit
+    let conv: ConversionFlag = .None
+    let spec_start: u64 = 0u64
+    let spec_end: u64 = 0u64
+    let has_spec: bool = false
+    let debug_eq_end: u64 = 0u64
+    let has_debug_eq: bool = false
+    let found_close: bool = false
+    let close_pos: u64 = limit
+
+    while i < limit {
+        let c: u8 = bytes[i]
+        if paren == 0u32 {
+            // Compound operators that contain `!` or `=` (`!=`, `==`, `<=`, `>=`, `:=`)
+            if (c == '!' || c == '=' || c == '<' || c == '>' || c == ':')
+                && i + 1u64 < limit
+                && bytes[i + 1u64] == '='
+            {
+                i += 2u64
+                continue
+            }
+            if c == '=' {
+                // Python 3.8+ debug specifier `f"{expr=}"`
+                has_debug_eq = true
+                expr_end = i
+                i += 1u64
+                while i < limit && (bytes[i] == ' ' || bytes[i] == '\t') {
+                    i += 1u64
+                }
+                debug_eq_end = i
+                continue
+            }
+            if c == '!' {
+                if !has_debug_eq {
+                    expr_end = i
+                }
+                if i + 1u64 >= limit {
+                    fail ParseError.new(.FStringError, "unclosed '{' in f-string", outer_span)
+                }
+                let cc: u8 = bytes[i + 1u64]
+                if cc == 's' { conv = .Str }
+                else if cc == 'r' { conv = .Repr }
+                else if cc == 'a' { conv = .Ascii }
+                else {
+                    fail ParseError.new(.FStringError, "invalid f-string conversion flag (expected !s, !r, or !a)", outer_span)
+                }
+                i += 2u64
+                if i < limit && bytes[i] == ':' {
+                    has_spec = true
+                    spec_start = i + 1u64
+                    let sp_close: u64 = find_spec_close(bytes, spec_start, limit, outer_span)?
+                    spec_end = sp_close
+                    close_pos = sp_close
+                    found_close = true
+                    break
+                }
+                if i < limit && bytes[i] == '}' {
+                    close_pos = i
+                    found_close = true
+                    break
+                }
+                fail ParseError.new(.FStringError, "expected '}' or ':' after f-string conversion flag", outer_span)
+            }
+            if c == ':' {
+                if !has_debug_eq {
+                    expr_end = i
+                }
+                has_spec = true
+                spec_start = i + 1u64
+                let sp_close: u64 = find_spec_close(bytes, spec_start, limit, outer_span)?
+                spec_end = sp_close
+                close_pos = sp_close
+                found_close = true
+                break
+            }
+            if c == '}' {
+                if !has_debug_eq {
+                    expr_end = i
+                }
+                close_pos = i
+                found_close = true
+                break
+            }
+        }
+
+        if c == '(' || c == '[' || c == '{' {
+            paren += 1u32
+            i += 1u64
+            continue
+        }
+        if c == ')' || c == ']' || c == '}' {
+            if paren == 0u32 {
+                fail ParseError.new(.FStringError, "unmatched closing delimiter inside f-string", outer_span)
+            }
+            paren -= 1u32
+            i += 1u64
+            continue
+        }
+        if c == '\'' || c == '"' {
+            i = skip_nested_string(bytes, i, limit, false)?
+            continue
+        }
+        if c == '#' {
+            let nl: u64 = std.bytes.find_byte(bytes, i + 1u64, limit, '\n')
+            if nl >= limit {
+                fail ParseError.new(.FStringError, "unclosed '{' in f-string", outer_span)
+            }
+            i = nl + 1u64
+            continue
+        }
+        if is_ascii_id_start(c) {
+            let f1: u8 = string_prefix_flag_1(c)
+            if f1 != 0u8 {
+                if i + 1u64 < limit && (bytes[i + 1u64] == '\'' || bytes[i + 1u64] == '"') {
+                    i = skip_nested_string(bytes, i + 1u64, limit, (f1 & STR_FLAG_FSTRING) != 0u8)?
+                    continue
+                }
+                if i + 2u64 < limit && (bytes[i + 2u64] == '\'' || bytes[i + 2u64] == '"') {
+                    let f2: u8 = string_prefix_flag_2(c, bytes[i + 1u64])
+                    if f2 != 0u8 {
+                        i = skip_nested_string(bytes, i + 2u64, limit, (f2 & STR_FLAG_FSTRING) != 0u8)?
+                        continue
+                    }
+                }
+            }
+            i += 1u64
+            while i < limit && is_ascii_id_cont(bytes[i]) {
+                i += 1u64
+            }
+            continue
+        }
+        i += 1u64
+    }
+
+    if !found_close {
+        fail ParseError.new(.FStringError, "unclosed '{' in f-string", outer_span)
+    }
+
+    // Extract raw expression slice & check non-empty
+    let trimmed_s: u64 = field_start
+    let trimmed_e: u64 = expr_end
+    while trimmed_s < trimmed_e && (bytes[trimmed_s] == ' ' || bytes[trimmed_s] == '\t' || bytes[trimmed_s] == '\n' || bytes[trimmed_s] == '\r') {
+        trimmed_s += 1u64
+    }
+    while trimmed_e > trimmed_s && (bytes[trimmed_e - 1u64] == ' ' || bytes[trimmed_e - 1u64] == '\t' || bytes[trimmed_e - 1u64] == '\n' || bytes[trimmed_e - 1u64] == '\r') {
+        trimmed_e -= 1u64
+    }
+    if trimmed_s >= trimmed_e {
+        fail ParseError.new(.FStringError, "empty expression not allowed in f-string", outer_span)
+    }
+
+    // Emit debug prefix string `"expr="` if `=` was used
+    if has_debug_eq {
+        let dbg_str: str = content[field_start..debug_eq_end].clone()
+        let dbg_id: ExprId = p_push_expr(mut p, .Constant { value: .Str(move dbg_str), kind: .None }, outer_span)
+        out_parts.push(dbg_id)
+        if conv == .None && !has_spec {
+            conv = .Repr
+        }
+    }
+
+    let expr_text: str = content[trimmed_s..trimmed_e].clone()
+    let val_id: ExprId = parse_fstring_subexpr(mut p, expr_text, outer_span)?
+    let fmt_spec: Option<ExprId> = if has_spec {
+        .Some(parse_fstring_spec(mut p, content, spec_start, spec_end, is_raw, outer_span, fdepth)?)
+    } else {
+        .None
+    }
+    let fv_id: ExprId = p_push_expr(mut p, 
+        .FormattedValue { value: val_id, conversion: conv, format_spec: fmt_spec },
+        outer_span,
+    )
+    out_parts.push(fv_id)
+    close_pos + 1u64
+}
+
+/// Find the closing `}` of a format specifier (accounting for nested `{...}` inside specs).
+priv fn find_spec_close(bytes: [u8], start: u64, limit: u64, outer_span: Span) -> u64 fails { ParseError } {
+    let i: u64 = start
+    let depth: u32 = 0u32
+    while i < limit {
+        let c: u8 = bytes[i]
+        if c == '{' {
+            depth += 1u32
+            i += 1u64
+        } else if c == '}' {
+            if depth == 0u32 {
+                return i
+            }
+            depth -= 1u32
+            i += 1u64
+        } else if c == '\\' {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    fail ParseError.new(.FStringError, "unterminated f-string format spec", outer_span)
+}
+
+/// Parse f-string body `content[start..end]` appending `Constant(Str)` and `FormattedValue` nodes to `out_parts`.
+priv fn parse_fstring_content_into(
+    mut p: Parser,
+    content: str,
+    start: u64,
+    end: u64,
+    is_raw: bool,
+    outer_span: Span,
+    fdepth: u32,
+    mut out_parts: Vec<ExprId>,
+) fails { ParseError } {
+    let bytes: [u8] = content
+    let lit: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = start
+    while i < end {
+        let c: u8 = bytes[i]
+        if c == '{' {
+            if i + 1u64 < end && bytes[i + 1u64] == '{' {
+                lit.push_byte('{')
+                i += 2u64
+                continue
+            }
+            if !lit.is_empty() {
+                let s: str = std.text.from_utf8_lossy(lit.view_of())
+                lit.clear()
+                let cid: ExprId = p_push_expr(mut p, .Constant { value: .Str(move s), kind: .None }, outer_span)
+                out_parts.push(cid)
+            }
+            i = parse_fstring_field(mut p, content, i + 1u64, end, is_raw, outer_span, fdepth, mut out_parts)?
+            continue
+        }
+        if c == '}' {
+            if i + 1u64 < end && bytes[i + 1u64] == '}' {
+                lit.push_byte('}')
+                i += 2u64
+                continue
+            }
+            fail ParseError.new(.FStringError, "single '}' is not allowed in f-string", outer_span)
+        }
+        if c == '\r' {
+            lit.push_byte('\n')
+            if i + 1u64 < end && bytes[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if c == '\\' && !is_raw {
+            if i + 1u64 < end && (bytes[i + 1u64] == '{' || bytes[i + 1u64] == '}') {
+                lit.push_byte('\\')
+                i += 1u64
+            } else {
+                i = decode_str_escape(bytes, i + 1u64, end, mut lit, outer_span)?
+            }
+            continue
+        }
+        lit.push_byte(c)
+        i += 1u64
+    }
+    if !lit.is_empty() {
+        let s: str = lit.into_str_lossy()
+        let cid: ExprId = p_push_expr(mut p, .Constant { value: .Str(move s), kind: .None }, outer_span)
+        out_parts.push(cid)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adjacent String Literal Sequence Parsing (Parser Integration)
+// ---------------------------------------------------------------------------
+
+/// Parse one or more consecutive `TokenKind.String` tokens starting at `p.pos` into a
+/// `Constant(Str)`, `Constant(Bytes)`, or `JoinedStr` expression node.
+priv fn parse_string_sequence(mut p: Parser) -> ExprId fails { ParseError } {
+    let first_idx: u64 = p.pos
+    let first_tok: Token = p.tokens[first_idx]
+    let count: u64 = 1u64
+    while first_idx + count < p.tokens.len() && p.tokens[first_idx + count].kind == .String {
+        count += 1u64
+    }
+    let last_tok: Token = p.tokens[first_idx + count - 1u64]
+    let full_span: Span = Span.new(first_tok.start, last_tok.end)
+    p.pos = first_idx + count
+
+    let bytes: [u8] = p.source
+
+    // Ultra-fast single-token path (covers >95% of all Python string literals)
+    if count == 1u64 {
+        let fl: u8 = first_tok.flags
+        let is_bytes: bool = (fl & STR_FLAG_BYTES) != 0u8
+        let is_fstr: bool = (fl & STR_FLAG_FSTRING) != 0u8
+        if !is_bytes && !is_fstr {
+            let (s0, e0) = string_inner_bounds(bytes, first_tok)
+            let kind_opt: Option<str> = if (fl & STR_FLAG_UNICODE) != 0u8 { .Some("u") } else { .None }
+            let has_esc: bool = (fl & STR_FLAG_HAS_ESCAPE) != 0u8
+            let is_raw: bool = (fl & STR_FLAG_RAW) != 0u8
+            // Zero-loop fast slice if no backslash and no `\r`
+            if (is_raw || !has_esc) && std.bytes.find_byte(bytes, s0, e0, '\r') >= e0 {
+                let s: str = p.source[s0..e0].clone()
+                return p_push_expr(mut p, .Constant { value: .Str(move s), kind: move kind_opt }, full_span)
+            }
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(e0 - s0)
+            unescape_str_into(bytes, s0, e0, is_raw, mut buf, full_span)?
+            let s: str = buf.into_str_lossy()
+            return p_push_expr(mut p, .Constant { value: .Str(move s), kind: move kind_opt }, full_span)
+        }
+        if is_bytes {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity((first_tok.end - first_tok.start).to_u64())
+            decode_bytes_into(bytes, first_tok, mut buf)?
+            return p_push_expr(mut p, .Constant { value: .Bytes(buf.into_vec()), kind: .None }, full_span)
+        }
+        // Single f-string
+        let (s0, e0) = string_inner_bounds(p.source, first_tok)
+        let fcontent: str = p.source[s0..e0].clone()
+        let parts: Vec<ExprId> = Vec.new()
+        let is_raw: bool = (fl & STR_FLAG_RAW) != 0u8
+        parse_fstring_content_into(mut p, fcontent, 0u64, fcontent.len(), is_raw, full_span, 0u32, mut parts)?
+        return p_push_expr(mut p, .JoinedStr { values: move parts }, full_span)
+    }
+
+    // Multi-token implicit string concatenation
+    let has_bytes: bool = false
+    let has_non_bytes: bool = false
+    let has_fstr: bool = false
+    for k in 0u64..count {
+        let tk: Token = p.tokens[first_idx + k]
+        if (tk.flags & STR_FLAG_BYTES) != 0u8 {
+            has_bytes = true
+        } else {
+            has_non_bytes = true
+            if (tk.flags & STR_FLAG_FSTRING) != 0u8 {
+                has_fstr = true
+            }
+        }
+    }
+    if has_bytes && has_non_bytes {
+        fail ParseError.new(.SyntaxError, "cannot mix bytes and nonbytes literals", full_span)
+    }
+
+    if has_bytes {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity((last_tok.end - first_tok.start).to_u64())
+        for k in 0u64..count {
+            decode_bytes_into(p.source, p.tokens[first_idx + k], mut buf)?
+        }
+        return p_push_expr(mut p, .Constant { value: .Bytes(buf.into_vec()), kind: .None }, full_span)
+    }
+
+    let kind_opt: Option<str> = if (first_tok.flags & STR_FLAG_UNICODE) != 0u8 { .Some("u") } else { .None }
+
+    if !has_fstr {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity((last_tok.end - first_tok.start).to_u64())
+        for k in 0u64..count {
+            let tk: Token = p.tokens[first_idx + k]
+            let (s0, e0) = string_inner_bounds(p.source, tk)
+            unescape_str_into(p.source, s0, e0, (tk.flags & STR_FLAG_RAW) != 0u8, mut buf, tk.span())?
+        }
+        let s: str = buf.into_str_lossy()
+        return p_push_expr(mut p, .Constant { value: .Str(move s), kind: move kind_opt }, full_span)
+    }
+
+    // Concatenation involving at least one f-string: merge adjacent constant chunks just like CPython/RustPython
+    let raw_parts: Vec<ExprId> = Vec.new()
+    for k in 0u64..count {
+        let tk: Token = p.tokens[first_idx + k]
+        let (s0, e0) = string_inner_bounds(p.source, tk)
+        let is_raw: bool = (tk.flags & STR_FLAG_RAW) != 0u8
+        if (tk.flags & STR_FLAG_FSTRING) != 0u8 {
+            let fcontent: str = p.source[s0..e0].clone()
+            parse_fstring_content_into(mut p, fcontent, 0u64, fcontent.len(), is_raw, full_span, 0u32, mut raw_parts)?
+        } else {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(e0 - s0)
+            unescape_str_into(p.source, s0, e0, is_raw, mut buf, tk.span())?
+            if !buf.is_empty() {
+                let s: str = buf.into_str_lossy()
+                let cid: ExprId = p_push_expr(mut p, .Constant { value: .Str(move s), kind: .None }, full_span)
+                raw_parts.push(cid)
+            }
+        }
+    }
+
+    // Deduplicate adjacent `Constant(Str)` pieces
+    let merged: Vec<ExprId> = Vec.with_capacity<ExprId>(raw_parts.len())
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    for pid in raw_parts {
+        let node = p.mod.exprs[pid.idx.to_u64()]
+        match node.kind {
+            .Constant { value: .Str(s), .. } => {
+                pending.push_str(s)
+            },
+            _ => {
+                if !pending.is_empty() {
+                    let s: str = std.text.from_utf8_lossy(pending.view_of())
+                    pending.clear()
+                    let cid: ExprId = p_push_expr(mut p, .Constant { value: .Str(move s), kind: .None }, full_span)
+                    merged.push(cid)
+                }
+                merged.push(pid)
+            },
+        }
+    }
+    if !pending.is_empty() {
+        let s: str = pending.into_str_lossy()
+        let cid: ExprId = p_push_expr(mut p, .Constant { value: .Str(move s), kind: .None }, full_span)
+        merged.push(cid)
+    }
+    p_push_expr(mut p, .JoinedStr { values: move merged }, full_span)
+}

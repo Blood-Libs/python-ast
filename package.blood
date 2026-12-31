@@ -1,0 +1,9 @@
+/// `python_ast`: pure Blood Python 3.12+ lexer, recursive-descent/Pratt parser,
+/// typed arena AST, and canonical Python unparser.
+/// Independently ported from `RustPython/Parser` (MIT License) and the Python 3.12 Grammar.
+Package {
+    name: "python_ast"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

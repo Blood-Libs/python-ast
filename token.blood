@@ -1,0 +1,225 @@
+/// Compact zero-copy Python 3.12+ token representation (12 bytes, `Copy`, zero heap allocation).
+namespace python_ast
+
+// String token flag bitmask (`Token.flags` when `kind == .String`).
+pub const STR_FLAG_RAW: u8 = 1u8
+pub const STR_FLAG_BYTES: u8 = 2u8
+pub const STR_FLAG_FSTRING: u8 = 4u8
+pub const STR_FLAG_UNICODE: u8 = 8u8
+pub const STR_FLAG_TRIPLE: u8 = 16u8
+pub const STR_FLAG_HAS_ESCAPE: u8 = 32u8
+pub const STR_FLAG_SINGLE_QUOTE: u8 = 64u8
+pub const STR_FLAG_HAS_BRACE: u8 = 128u8
+
+// Number token flag bitmask (`Token.flags` when `kind is .Int | .Float | .Imag`).
+pub const NUM_BASE_MASK: u8 = 3u8
+pub const NUM_BASE_DEC: u8 = 0u8
+pub const NUM_BASE_HEX: u8 = 1u8
+pub const NUM_BASE_OCT: u8 = 2u8
+pub const NUM_BASE_BIN: u8 = 3u8
+pub const NUM_FLAG_UNDERSCORE: u8 = 4u8
+
+/// All Python 3.12+ lexical token kinds.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    // Structural tokens
+    Indent,
+    Dedent,
+    Newline,
+    Eof,
+
+    // Identifiers and literals
+    Name,
+    Int,
+    Float,
+    Imag,
+    String,
+
+    // 35 hard keywords
+    KwFalse,
+    KwNone,
+    KwTrue,
+    KwAnd,
+    KwAs,
+    KwAssert,
+    KwAsync,
+    KwAwait,
+    KwBreak,
+    KwClass,
+    KwContinue,
+    KwDef,
+    KwDel,
+    KwElif,
+    KwElse,
+    KwExcept,
+    KwFinally,
+    KwFor,
+    KwFrom,
+    KwGlobal,
+    KwIf,
+    KwImport,
+    KwIn,
+    KwIs,
+    KwLambda,
+    KwNonlocal,
+    KwNot,
+    KwOr,
+    KwPass,
+    KwRaise,
+    KwReturn,
+    KwTry,
+    KwWhile,
+    KwWith,
+    KwYield,
+
+    // Delimiters and punctuation
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Colon,
+    Semi,
+    Dot,
+    Ellipsis,
+    Arrow,
+    At,
+    Equal,
+    ColonEqual,
+
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    DoubleStar,
+    Slash,
+    DoubleSlash,
+    Percent,
+    LShift,
+    RShift,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
+    EqEqual,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+
+    // Augmented assignment operators
+    PlusEqual,
+    MinusEqual,
+    StarEqual,
+    DoubleStarEqual,
+    SlashEqual,
+    DoubleSlashEqual,
+    PercentEqual,
+    AtEqual,
+    AmpEqual,
+    PipeEqual,
+    CaretEqual,
+    LShiftEqual,
+    RShiftEqual,
+}
+
+/// Zero-copy token pointing into the original UTF-8 source buffer.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub flags: u8,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Construct a token with zero flags.
+@inline
+pub fn Token.new(kind: TokenKind, start: u32, end: u32) -> Token {
+    Token { kind, flags: 0u8, start, end }
+}
+
+/// Construct a token with metadata flags.
+@inline
+pub fn Token.with_flags(kind: TokenKind, flags: u8, start: u32, end: u32) -> Token {
+    Token { kind, flags, start, end }
+}
+
+/// Byte span of the token.
+@inline
+pub fn Token.span(t: Token) -> Span {
+    Span { start: t.start, end: t.end }
+}
+
+/// Zero-copy slice of the token text in `source`.
+@inline
+pub fn Token.slice(t: Token, source: str) -> view str {
+    let s: u64 = t.start.to_u64()
+    let e: u64 = t.end.to_u64()
+    if s <= e && e <= source.len() {
+        source[s..e]
+    } else {
+        source[0u64..0u64]
+    }
+}
+
+/// True if `kind` is one of Python 3.12's 35 hard keywords.
+@inline
+pub fn TokenKind.is_keyword(k: TokenKind) -> bool {
+    match k {
+        .KwFalse | .KwNone | .KwTrue | .KwAnd | .KwAs | .KwAssert | .KwAsync | .KwAwait
+        | .KwBreak | .KwClass | .KwContinue | .KwDef | .KwDel | .KwElif | .KwElse | .KwExcept
+        | .KwFinally | .KwFor | .KwFrom | .KwGlobal | .KwIf | .KwImport | .KwIn | .KwIs
+        | .KwLambda | .KwNonlocal | .KwNot | .KwOr | .KwPass | .KwRaise | .KwReturn | .KwTry
+        | .KwWhile | .KwWith | .KwYield => true,
+        _ => false,
+    }
+}
+
+/// True if `kind` is an augmented assignment operator (`+=`..`//=`, `@=`).
+@inline
+pub fn TokenKind.is_aug_assign(k: TokenKind) -> bool {
+    match k {
+        .PlusEqual | .MinusEqual | .StarEqual | .DoubleStarEqual | .SlashEqual
+        | .DoubleSlashEqual | .PercentEqual | .AtEqual | .AmpEqual | .PipeEqual
+        | .CaretEqual | .LShiftEqual | .RShiftEqual => true,
+        _ => false,
+    }
+}
+
+/// True if a `Name` token is a Python 3.12 soft keyword (`match`, `case`, `type`, `_`).
+pub fn Token.is_soft_keyword(t: Token, source: str) -> bool {
+    if t.kind != .Name {
+        return false
+    }
+    let bytes: [u8] = source
+    let s: u64 = t.start.to_u64()
+    let e: u64 = t.end.to_u64()
+    if e > bytes.len || s > e {
+        return false
+    }
+    let len: u64 = e - s
+    if len == 1u64 {
+        return bytes[s] == '_'
+    }
+    if len == 4u64 {
+        let b0: u8 = bytes[s]
+        if b0 == 'c' {
+            return bytes[s + 1u64] == 'a' && bytes[s + 2u64] == 's' && bytes[s + 3u64] == 'e'
+        }
+        if b0 == 't' {
+            return bytes[s + 1u64] == 'y' && bytes[s + 2u64] == 'p' && bytes[s + 3u64] == 'e'
+        }
+        return false
+    }
+    if len == 5u64 {
+        return bytes[s] == 'm'
+            && bytes[s + 1u64] == 'a'
+            && bytes[s + 2u64] == 't'
+            && bytes[s + 3u64] == 'c'
+            && bytes[s + 4u64] == 'h'
+    }
+    false
+}

@@ -1,0 +1,120 @@
+/// Seeded `std.Tape` property tests verifying lexer/parser crash-freedom, span bounds,
+/// and parse -> unparse -> re-parse idempotence on generated Python programs.
+namespace python_ast
+
+priv fn gen_expr_str(mut t: std.Tape, depth: u32) -> str {
+    if depth == 0u32 {
+        let pick: u64 = t.pick(6u64)
+        if pick == 0u64 { return "x" }
+        if pick == 1u64 { return "y" }
+        if pick == 2u64 { return "0" }
+        if pick == 3u64 { return "42" }
+        if pick == 4u64 { return "True" }
+        return "'hi'"
+    }
+    let kind: u64 = t.pick(8u64)
+    if kind == 0u64 {
+        let a: str = gen_expr_str(mut t, depth - 1u32)
+        let b: str = gen_expr_str(mut t, depth - 1u32)
+        let op_idx: u64 = t.pick(6u64)
+        let op: str = if op_idx == 0u64 { "+" }
+            else if op_idx == 1u64 { "-" }
+            else if op_idx == 2u64 { "*" }
+            else if op_idx == 3u64 { "//" }
+            else if op_idx == 4u64 { "|" }
+            else { "**" }
+        return "($a $op $b)"
+    }
+    if kind == 1u64 {
+        let a: str = gen_expr_str(mut t, depth - 1u32)
+        let b: str = gen_expr_str(mut t, depth - 1u32)
+        return "($a and $b)"
+    }
+    if kind == 2u64 {
+        let a: str = gen_expr_str(mut t, depth - 1u32)
+        let b: str = gen_expr_str(mut t, depth - 1u32)
+        return "($a < $b)"
+    }
+    if kind == 3u64 {
+        let a: str = gen_expr_str(mut t, depth - 1u32)
+        let b: str = gen_expr_str(mut t, depth - 1u32)
+        return "[$a, $b]"
+    }
+    if kind == 4u64 {
+        let a: str = gen_expr_str(mut t, depth - 1u32)
+        let b: str = gen_expr_str(mut t, depth - 1u32)
+        return "f($a, k=$b)"
+    }
+    if kind == 5u64 {
+        let a: str = gen_expr_str(mut t, depth - 1u32)
+        let b: str = gen_expr_str(mut t, depth - 1u32)
+        let c: str = gen_expr_str(mut t, depth - 1u32)
+        return "($a if $b else $c)"
+    }
+    if kind == 6u64 {
+        let a: str = gen_expr_str(mut t, depth - 1u32)
+        return "(-$a)"
+    }
+    let a: str = gen_expr_str(mut t, depth - 1u32)
+    "(not $a)"
+}
+
+test "prop_expr_roundtrip_and_span_bounds" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let expr_src: str = gen_expr_str(mut t, 3u32)
+    let (m1, e1) = parse_expr(expr_src)?
+    let n: u32 = expr_src.len().to_u32()
+    for node in m1.exprs {
+        assert node.span.start <= node.span.end
+        assert node.span.end <= n
+    }
+    let u1: str = unparse_expr(m1, e1)
+    let (m2, e2) = parse_expr(u1)?
+    let u2: str = unparse_expr(m2, e2)
+    assert u1 == u2
+}
+
+test "prop_arbitrary_python_tokens_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: Vec<str> = [
+        "def ", "class ", "if ", "elif ", "else:", "for ", "in ", "while ", "try:",
+        "except ", "except* ", "finally:", "with ", "async ", "await ", "match ",
+        "case ", "return ", "yield ", "type ", "lambda ", "x", "y", "_", "123",
+        "0xff", "3.14", "'s'", "f'{x}'", "b'a'", "(", ")", "[", "]", "{", "}",
+        ":", ",", ".", "=", ":=", "+=", "==", "**", "|", "->", "\n", "\n    ",
+        "\n        ", " # c\n", "\\\n", " ",
+    ]
+    let len: u64 = t.pick(24u64) + 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len * 4u64)
+    for _ in 0u64..len {
+        let idx: u64 = t.pick(alphabet.len())
+        buf.push_str(alphabet[idx])
+    }
+    let src: str = buf.into_str_lossy()
+    let n: u32 = src.len().to_u32()
+    let res: Result<Module, ParseError> = try parse_module(src)
+    match res {
+        .Ok(m) => {
+            for st in m.stmts {
+                assert st.span.start <= st.span.end
+                assert st.span.end <= n
+            }
+            for ex in m.exprs {
+                assert ex.span.start <= ex.span.end
+                assert ex.span.end <= n
+            }
+            for pat in m.patterns {
+                assert pat.span.start <= pat.span.end
+                assert pat.span.end <= n
+            }
+            // Any accepted module must also unparse and re-parse cleanly
+            let unparsed: str = unparse_module(m)
+            let m2: Module = parse_module(unparsed)?
+            assert m2.body.len() == m.body.len()
+        },
+        .Err(err) => {
+            assert err.span.start <= err.span.end
+            assert err.span.end <= n
+        },
+    }
+}
