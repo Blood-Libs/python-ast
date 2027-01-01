@@ -1,0 +1,30 @@
+# python-ast (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Python 3.12+ lexer (PEP 701 f-strings, dual-column INDENT/DEDENT), Pratt/recursive-descent parser, flat-arena typed AST & canonical unparser
+
+- Version: v0.1.0
+- Package name: python_ast
+- Install: `blood pkg add github:Blood-Libs/python-ast@v0.1.0 --name python_ast`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/python-ast
+- Docs: https://blood-libs.github.io/python-ast/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.970 ms vs Rust 4.851 ms (5.00x Rust/Blood)
+- WASM32: Blood 1.708 ms vs Rust 8.821 ms
+- Native ELF: Blood 384.0 KiB vs Rust 2050.9 KiB (-81%)
+- Peak RSS: Blood 2496 KiB vs Rust 4244 KiB (-41%)
+
+## Modules (9 source files, 7373 LOC, 12 pub fn)
+- `ast.blood` (474 LOC, 0 pub fn, 27 pub types)
+- `error.blood` (72 LOC, 0 pub fn, 3 pub types)
+- `lexer.blood` (1286 LOC, 1 pub fn, 0 pub types)
+- `parser.blood` (406 LOC, 4 pub fn, 1 pub types)
+- `parser_expr.blood` (946 LOC, 0 pub fn, 0 pub types)
+- `parser_stmt.blood` (1283 LOC, 0 pub fn, 0 pub types)
+- `strings.blood` (826 LOC, 3 pub fn, 0 pub types)
+- `token.blood` (225 LOC, 0 pub fn, 16 pub types)
+- `unparse.blood` (1109 LOC, 4 pub fn, 0 pub types)
